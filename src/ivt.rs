@@ -380,13 +380,15 @@ pub struct Representation {
 impl fmt::Display for Representation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("#")?;
-        if let Some(major) = self.major {
-            write!(f, "{}", major)?;
+        match (self.major, self.ai) {
+            (Some(major), Some(ai)) => write!(f, "{}.{}", major, ai),
+            (Some(major), None) => write!(f, "{}", major),
+            // Bare `#` is the only valid form without a major. Any `ai`
+            // without a major can't be constructed by the parser, but the
+            // type is public; print `#` and drop the stray ai rather than
+            // emit invalid CDDL like `#.5`.
+            (None, _) => Ok(()),
         }
-        if let Some(ai) = self.ai {
-            write!(f, ".{}", ai)?;
-        }
-        Ok(())
     }
 }
 

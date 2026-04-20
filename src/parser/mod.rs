@@ -1899,6 +1899,67 @@ mod tests {
     }
 
     #[test]
+    fn hexfloat_edge_cases() {
+        // Negative exponent: 0x1.8 = 1.5; 1.5 * 2^-1 = 0.75
+        assert_eq!(value("0x1.8p-1").unwrap().1, Value::Float(0.75));
+        // No fractional part: 0x1p+1 = 2.0
+        assert_eq!(value("0x1p+1").unwrap().1, Value::Float(2.0));
+        // Zero exponent: 0x1.0p+0 = 1.0 (also the bare 0x1p+0 case)
+        assert_eq!(value("0x1.0p+0").unwrap().1, Value::Float(1.0));
+        // Multi-digit whole: 0x10 = 16; 16 * 2 = 32.
+        assert_eq!(value("0x10p+1").unwrap().1, Value::Float(32.0));
+        // Uppercase P is allowed by the parser grammar.
+        assert_eq!(value("0x1.0P+0").unwrap().1, Value::Float(1.0));
+        // Exponent without an explicit sign.
+        assert_eq!(value("0x1p0").unwrap().1, Value::Float(1.0));
+        // Fraction with multiple hex digits: 0x1.2 = 1 + 2/16 = 1.125; * 2 = 2.25.
+        assert_eq!(value("0x1.2p+1").unwrap().1, Value::Float(2.25));
+    }
+
+    #[test]
+    fn representation_with_large_ai() {
+        // Additional info can be any u64 (representation, not tag).
+        assert_eq!(
+            type2("#0.65535").unwrap().1,
+            Type2::Representation(TypeRepresentation {
+                major: Some(0),
+                ai: Some(65535),
+            })
+        );
+        // major=0 alone (no ai).
+        assert_eq!(
+            type2("#0").unwrap().1,
+            Type2::Representation(TypeRepresentation {
+                major: Some(0),
+                ai: None,
+            })
+        );
+    }
+
+    #[test]
+    fn tagged_without_inner_type() {
+        // `#6` alone (no tag number, no inner type) is still a valid TypeTagged.
+        assert_eq!(
+            type2("#6").unwrap().1,
+            Type2::Tagged(TypeTagged {
+                tag: None,
+                item: None,
+            })
+        );
+        // `#6(bstr)` — no specific tag, but inner type constraint.
+        assert_eq!(
+            type2("#6(bstr)").unwrap().1,
+            Type2::Tagged(TypeTagged {
+                tag: None,
+                item: Some(Type(vec![Type1::Simple(Type2::Typename(NameGeneric {
+                    name: "bstr".into(),
+                    generic_args: vec![],
+                }))])),
+            })
+        );
+    }
+
+    #[test]
     fn test_rule() {
         let result = rule("foo=bar").unwrap().1;
 

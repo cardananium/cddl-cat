@@ -1455,3 +1455,301 @@ fn cbor_mismatch_reports_array_element_path() {
     assert_eq!(err.path().as_deref(), Some("$.people[1]"));
     assert_byte_spans(&err, &[(24, 47)]);
 }
+
+#[test]
+fn cbor_representation_integer_widths() {
+    // CBOR major 0 with additional-info values.
+    // 0x00..=0x17 encode 0..=23 directly; 0x18 1-byte follows; 0x19 2 bytes; etc.
+    validate_cbor_bytes("thing", r#"thing = #0.0"#, b"\x00").unwrap();
+    validate_cbor_bytes("thing", r#"thing = #0.23"#, cbor::INT_23).unwrap();
+    validate_cbor_bytes("thing", r#"thing = #0.24"#, cbor::INT_24).unwrap();
+    validate_cbor_bytes("thing", r#"thing = #0.25"#, cbor::INT_65535).unwrap();
+    validate_cbor_bytes("thing", r#"thing = #0.26"#, cbor::INT_65536).unwrap();
+    validate_cbor_bytes("thing", r#"thing = #0.27"#, cbor::INT_1T).unwrap();
+
+    // Wrong additional-info should reject even for matching numeric type.
+    validate_cbor_bytes("thing", r#"thing = #0.24"#, cbor::INT_23).err_mismatch();
+    validate_cbor_bytes("thing", r#"thing = #0.23"#, cbor::INT_24).err_mismatch();
+    validate_cbor_bytes("thing", r#"thing = #0.25"#, cbor::INT_24).err_mismatch();
+
+    // Positive integers should never match nint representations.
+    validate_cbor_bytes("thing", r#"thing = #1"#, cbor::INT_1).err_mismatch();
+    validate_cbor_bytes("thing", r#"thing = #0"#, cbor::NINT_1).err_mismatch();
+
+    // Negative integer specific widths:
+    // NINT_1 = 0x20 (-1) direct encoding
+    // NINT_999 = 0x39 0x03 0xe6 (2-byte encoding)
+    validate_cbor_bytes("thing", r#"thing = #1.0"#, cbor::NINT_1).unwrap();
+    validate_cbor_bytes("thing", r#"thing = #1.25"#, cbor::NINT_999).unwrap();
+    validate_cbor_bytes("thing", r#"thing = #1.0"#, cbor::NINT_999).err_mismatch();
+}
+
+#[test]
+fn cbor_representation_length_selectors() {
+    // #2.n (byte string with specific length encoding), #3.n (text), #4.n (array), #5.n (map)
+    // BYTES_123 = 0x43 0x01 0x02 0x03 (length 3, direct encoding ai=3)
+    validate_cbor_bytes("thing", r#"thing = #2.3"#, cbor::BYTES_123).unwrap();
+    validate_cbor_bytes("thing", r#"thing = #2.4"#, cbor::BYTES_123).err_mismatch();
+
+    // TEXT_IETF = 0x64 "IETF" (length 4, ai=4)
+    validate_cbor_bytes("thing", r#"thing = #3.4"#, cbor::TEXT_IETF).unwrap();
+    validate_cbor_bytes("thing", r#"thing = #3.3"#, cbor::TEXT_IETF).err_mismatch();
+
+    // ARRAY_123 = 0x83 ... (length 3, ai=3)
+    validate_cbor_bytes("thing", r#"thing = #4.3"#, cbor::ARRAY_123).unwrap();
+    validate_cbor_bytes("thing", r#"thing = #4.2"#, cbor::ARRAY_123).err_mismatch();
+
+    // Empty containers.
+    validate_cbor_bytes("thing", r#"thing = #2.0"#, cbor::BYTES_EMPTY).unwrap();
+    validate_cbor_bytes("thing", r#"thing = #3.0"#, cbor::TEXT_EMPTY).unwrap();
+    validate_cbor_bytes("thing", r#"thing = #4.0"#, cbor::ARRAY_EMPTY).unwrap();
+
+    // Type-mismatched majors.
+    validate_cbor_bytes("thing", r#"thing = #2"#, cbor::TEXT_EMPTY).err_mismatch();
+    validate_cbor_bytes("thing", r#"thing = #3"#, cbor::BYTES_EMPTY).err_mismatch();
+}
+
+#[test]
+fn cbor_representation_major_7_simples() {
+    // Major 7 carries booleans, null, undefined, floats, and other simples.
+    validate_cbor_bytes("thing", r#"thing = #7.20"#, cbor::BOOL_FALSE).unwrap();
+    validate_cbor_bytes("thing", r#"thing = #7.21"#, cbor::BOOL_TRUE).unwrap();
+    validate_cbor_bytes("thing", r#"thing = #7.22"#, cbor::NULL).unwrap();
+    validate_cbor_bytes("thing", r#"thing = #7.23"#, cbor::UNDEFINED).unwrap();
+
+    // Wrong additional info for simple values.
+    validate_cbor_bytes("thing", r#"thing = #7.20"#, cbor::BOOL_TRUE).err_mismatch();
+    validate_cbor_bytes("thing", r#"thing = #7.21"#, cbor::BOOL_FALSE).err_mismatch();
+    validate_cbor_bytes("thing", r#"thing = #7.22"#, cbor::UNDEFINED).err_mismatch();
+    validate_cbor_bytes("thing", r#"thing = #7.23"#, cbor::NULL).err_mismatch();
+
+    // #7 without ai should accept any simple/float/bool/null/undefined.
+    validate_cbor_bytes("thing", r#"thing = #7"#, cbor::BOOL_TRUE).unwrap();
+    validate_cbor_bytes("thing", r#"thing = #7"#, cbor::NULL).unwrap();
+    validate_cbor_bytes("thing", r#"thing = #7"#, cbor::UNDEFINED).unwrap();
+    validate_cbor_bytes("thing", r#"thing = #7"#, cbor::FLOAT_1_0).unwrap();
+
+    // Float ai 25/26/27 identifies the actual encoded width.
+    validate_cbor_bytes("thing", r#"thing = #7.25"#, cbor::FLOAT_0_0).unwrap();
+    validate_cbor_bytes("thing", r#"thing = #7.26"#, cbor::FLOAT_1E5).unwrap();
+    validate_cbor_bytes("thing", r#"thing = #7.27"#, cbor::FLOAT_1E300).unwrap();
+    // 1e300 cannot be represented in f16 or f32.
+    validate_cbor_bytes("thing", r#"thing = #7.25"#, cbor::FLOAT_1E300).err_mismatch();
+    validate_cbor_bytes("thing", r#"thing = #7.26"#, cbor::FLOAT_1E300).err_mismatch();
+}
+
+#[test]
+fn cbor_representation_tag_major_6() {
+    // #6 as a pure representation selector (not tagged-with-type syntax)
+    // should match any tagged value; #6.n should restrict to that tag.
+    let tagged_24 =
+        cbor_to_vec(&CborValue::Tag(24, Box::new(CborValue::Bytes(vec![0x17])))).unwrap();
+    let self_describe = cbor_to_vec(&CborValue::Tag(
+        55799,
+        Box::new(CborValue::Integer(1.into())),
+    ))
+    .unwrap();
+
+    validate_cbor_bytes("thing", r#"thing = #6"#, &tagged_24).unwrap();
+    validate_cbor_bytes("thing", r#"thing = #6.24"#, &tagged_24).unwrap();
+    validate_cbor_bytes("thing", r#"thing = #6.55799"#, &self_describe).unwrap();
+
+    // Wrong tag number fails.
+    validate_cbor_bytes("thing", r#"thing = #6.55799"#, &tagged_24).err_mismatch();
+    validate_cbor_bytes("thing", r#"thing = #6"#, cbor::INT_1).err_mismatch();
+}
+
+#[test]
+fn cbor_float_special_values_match_any_width() {
+    // NaN and Infinity are representable in any float width; they should
+    // validate against float16/float32 regardless of the encoded width.
+    let nan_bytes = cbor_to_vec(&f64::NAN).unwrap();
+    let pos_inf = cbor_to_vec(&f64::INFINITY).unwrap();
+    let neg_inf = cbor_to_vec(&f64::NEG_INFINITY).unwrap();
+    let zero = cbor_to_vec(&0.0f64).unwrap();
+    let neg_zero = cbor_to_vec(&-0.0f64).unwrap();
+
+    for cddl in [
+        r#"thing = float16"#,
+        r#"thing = float32"#,
+        r#"thing = float64"#,
+        r#"thing = float"#,
+    ] {
+        validate_cbor_bytes("thing", cddl, &nan_bytes).unwrap();
+        validate_cbor_bytes("thing", cddl, &pos_inf).unwrap();
+        validate_cbor_bytes("thing", cddl, &neg_inf).unwrap();
+        validate_cbor_bytes("thing", cddl, &zero).unwrap();
+        validate_cbor_bytes("thing", cddl, &neg_zero).unwrap();
+    }
+}
+
+#[test]
+fn cbor_undefined_in_structures() {
+    // Undefined placed inside an array should match when the schema allows it.
+    let arr_with_undef = cbor_to_vec(&vec![
+        CborValue::Integer(Integer::from(1)),
+        CborValue::Null, // placeholder; we'll patch below
+    ])
+    .unwrap();
+    // Manually craft: array of 2 items (0x82), 1 (0x01), undefined (0xf7).
+    let arr_with_undef = {
+        let mut _unused = arr_with_undef;
+        _unused.clear();
+        _unused.extend_from_slice(b"\x82\x01\xf7");
+        _unused
+    };
+    validate_cbor_bytes("thing", r#"thing = [int, undefined]"#, &arr_with_undef).unwrap();
+    validate_cbor_bytes("thing", r#"thing = [int, int]"#, &arr_with_undef).err_mismatch();
+
+    // Undefined accepted under `any`.
+    validate_cbor_bytes("thing", r#"thing = any"#, cbor::UNDEFINED).unwrap();
+
+    // Undefined in a choice.
+    validate_cbor_bytes("thing", r#"thing = undefined / tstr"#, cbor::UNDEFINED).unwrap();
+    validate_cbor_bytes("thing", r#"thing = undefined / tstr"#, cbor::TEXT_IETF).unwrap();
+
+    // Undefined should be rejected by strict prelude types.
+    validate_cbor_bytes("thing", r#"thing = int"#, cbor::UNDEFINED).err_mismatch();
+    validate_cbor_bytes("thing", r#"thing = bool"#, cbor::UNDEFINED).err_mismatch();
+    validate_cbor_bytes("thing", r#"thing = nil"#, cbor::UNDEFINED).err_mismatch();
+    validate_cbor_bytes("thing", r#"thing = tstr"#, cbor::UNDEFINED).err_mismatch();
+    validate_cbor_bytes("thing", r#"thing = bstr"#, cbor::UNDEFINED).err_mismatch();
+
+    // Optional key whose value is undefined.
+    let map_with_undef = b"\xa1\x63\x6b\x65\x79\xf7"; // {"key": undefined}
+    validate_cbor_bytes("thing", r#"thing = { key: undefined }"#, map_with_undef).unwrap();
+}
+
+#[test]
+fn cbor_hexfloat_edge_cases() {
+    // Negative exponent: 0x1.8 = 1.5; 1.5 * 2^-1 = 0.75
+    let point_75 = cbor_to_vec(&0.75f64).unwrap();
+    validate_cbor_bytes("thing", r#"thing = 0x1.8p-1"#, &point_75).unwrap();
+
+    // No fractional part.
+    let two = cbor_to_vec(&2.0f64).unwrap();
+    validate_cbor_bytes("thing", r#"thing = 0x1p+1"#, &two).unwrap();
+
+    // Multi-hex-digit whole part.
+    let big = cbor_to_vec(&32.0f64).unwrap();
+    validate_cbor_bytes("thing", r#"thing = 0x10p+1"#, &big).unwrap();
+
+    // Zero exponent: 0x1.0p+0 = 1.0
+    validate_cbor_bytes("thing", r#"thing = 0x1.0p+0"#, cbor::FLOAT_1_0).unwrap();
+
+    // Uppercase P accepted.
+    validate_cbor_bytes("thing", r#"thing = 0x1.0P+0"#, cbor::FLOAT_1_0).unwrap();
+}
+
+#[test]
+fn cbor_trailing_data_error() {
+    // `\x01\x02` is two successive one-byte CBOR items; the first parses fully
+    // and the second is treated as trailing data for the single-item API.
+    let err = validate_cbor_bytes("thing", r#"thing = int"#, b"\x01\x02").unwrap_err();
+    assert!(
+        matches!(err, ValidateError::ValueError(ref msg) if msg.contains("trailing CBOR data")),
+        "unexpected error: {:?}",
+        err
+    );
+    assert!(err.to_string().contains("byte 1"));
+}
+
+#[test]
+fn cbor_invalid_input_errors() {
+    // Zero bytes — unexpected EOF.
+    let err = validate_cbor_bytes("thing", r#"thing = int"#, b"").unwrap_err();
+    assert!(matches!(err, ValidateError::ValueError(_)));
+
+    // Truncated array header.
+    let err = validate_cbor_bytes("thing", r#"thing = [int, int]"#, b"\x82\x01").unwrap_err();
+    assert!(err.to_string().contains("byte"));
+
+    // A bare `break` token is not valid at the top level.
+    let err = validate_cbor_bytes("thing", r#"thing = int"#, b"\xff").unwrap_err();
+    assert!(matches!(err, ValidateError::ValueError(_)));
+}
+
+#[test]
+fn cbor_byte_location_top_level_mismatches() {
+    // Single-byte value at offset 0..1.
+    let err = validate_cbor_bytes("thing", r#"thing = tstr"#, cbor::INT_1).unwrap_err();
+    assert_byte_spans(&err, &[(0, 1)]);
+
+    // Two-byte value (ai=24 prefix + data).
+    let err = validate_cbor_bytes("thing", r#"thing = tstr"#, cbor::INT_24).unwrap_err();
+    assert_byte_spans(&err, &[(0, 2)]);
+
+    // Representation selector mismatch should also report a byte span.
+    let err = validate_cbor_bytes("thing", r#"thing = #0.24"#, cbor::INT_23).unwrap_err();
+    assert_byte_spans(&err, &[(0, 1)]);
+}
+
+#[test]
+fn cbor_byte_location_nested_array() {
+    // Schema: array of three ints; feed array with a non-int in the middle.
+    // Bytes: 0x83 0x01 0x63 "foo" 0x02  => [1, "foo", 2]
+    // offsets: 0: header(0x83), 1: 0x01, 2: 0x63 "foo" (4 bytes), 6: 0x02
+    let bytes = b"\x83\x01\x63foo\x02";
+    let err = validate_cbor_bytes("thing", r#"thing = [int, int, int]"#, bytes).unwrap_err();
+    assert_eq!(err.path().as_deref(), Some("$[1]"));
+    assert_byte_spans(&err, &[(2, 6)]);
+}
+
+#[test]
+fn cbor_extension_incompatible_generics() {
+    // Extending a rule that declares generic parameters with a mismatched
+    // parameter list should surface as a generic error (or structural).
+    let cddl = "foo<T> = T\nfoo<U, V> = U\nmain = foo";
+    let result = validate_cbor_bytes("main", cddl, cbor::INT_1);
+    assert!(result.is_err(), "expected error, got {:?}", result);
+}
+
+#[test]
+fn cbor_duplicate_rule_is_structural() {
+    // Two plain `=` rules with the same name are a duplicate definition.
+    let cddl = "thing = int\nthing = tstr";
+    let result = validate_cbor_bytes("thing", cddl, cbor::INT_1);
+    assert!(
+        matches!(result, Err(ValidateError::Structural(_))),
+        "expected structural error, got {:?}",
+        result
+    );
+}
+
+#[test]
+fn cbor_group_extension_accumulates_choices() {
+    // `//=` should let additional group choices participate in validation.
+    let cddl = r#"
+        msg //= (tag: 1, value: int)
+        msg //= (tag: 2, value: tstr)
+        outer = { msg }
+    "#;
+    // {tag: 1, value: 7}
+    let msg_int = cbor_to_vec(&CborValue::Map(vec![
+        (CborValue::Text("tag".into()), CborValue::Integer(1.into())),
+        (
+            CborValue::Text("value".into()),
+            CborValue::Integer(7.into()),
+        ),
+    ]))
+    .unwrap();
+    // {tag: 2, value: "ok"}
+    let msg_tstr = cbor_to_vec(&CborValue::Map(vec![
+        (CborValue::Text("tag".into()), CborValue::Integer(2.into())),
+        (
+            CborValue::Text("value".into()),
+            CborValue::Text("ok".into()),
+        ),
+    ]))
+    .unwrap();
+    // {tag: 3, value: []} — not covered by either extension
+    let msg_bad = cbor_to_vec(&CborValue::Map(vec![
+        (CborValue::Text("tag".into()), CborValue::Integer(3.into())),
+        (CborValue::Text("value".into()), CborValue::Array(vec![])),
+    ]))
+    .unwrap();
+
+    validate_cbor_bytes("outer", cddl, &msg_int).unwrap();
+    validate_cbor_bytes("outer", cddl, &msg_tstr).unwrap();
+    validate_cbor_bytes("outer", cddl, &msg_bad).err_mismatch();
+}

@@ -273,11 +273,13 @@ pub(crate) fn parse_cbor_indexed(bytes: &[u8]) -> Result<IndexedValue, ValidateE
 
 pub(crate) fn parse_cbor_sequence(bytes: &[u8]) -> Result<Vec<Value>, ValidateError> {
     let mut decoder = Decoder::from(Cursor::new(bytes));
-    let mut index = LocationIndex::default();
+    // Byte locations for `.cborseq` elements aren't surfaced upstream; we
+    // pass a scratch index into the shared parser and discard it here.
+    let mut scratch = LocationIndex::default();
     let mut values = Vec::new();
 
     while decoder.offset() < bytes.len() {
-        let parsed = parse_value(&mut decoder, None, &mut index)?;
+        let parsed = parse_value(&mut decoder, None, &mut scratch)?;
         values.push(parsed.value);
     }
 

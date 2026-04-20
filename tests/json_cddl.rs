@@ -1360,3 +1360,72 @@ fn json_choiceify_array() {
     let json = r#"[ 2 ]"#;
     validate_json_str("array", cddl_input, json).err_structural();
 }
+
+#[test]
+fn json_representation_length_selectors() {
+    // JSON strings decode to Value::Text (major 3), so `#3.n` should match on length.
+    validate_json_str("thing", r#"thing = #3.4"#, r#""IETF""#).unwrap();
+    validate_json_str("thing", r#"thing = #3.5"#, r#""hello""#).unwrap();
+    validate_json_str("thing", r#"thing = #4.3"#, "[1, 2, 3]").unwrap();
+    validate_json_str("thing", r#"thing = #5.1"#, r#"{"a": 1}"#).unwrap();
+
+    // Mismatched length additional-info fails.
+    validate_json_str("thing", r#"thing = #3.3"#, r#""IETF""#).err_mismatch();
+    validate_json_str("thing", r#"thing = #4.2"#, "[1, 2, 3]").err_mismatch();
+    validate_json_str("thing", r#"thing = #5.0"#, r#"{"a": 1}"#).err_mismatch();
+
+    // JSON has no bytes type, so byte representations don't apply to strings.
+    validate_json_str("thing", r#"thing = #2"#, r#""hello""#).err_mismatch();
+}
+
+#[test]
+fn json_hexfloat_edge_cases() {
+    // Negative exponent: 0x1.8 = 1.5; 1.5 * 2^-1 = 0.75
+    validate_json_str("thing", r#"thing = 0x1.8p-1"#, "0.75").unwrap();
+    // No fractional part: 0x1p+1 = 2
+    validate_json_str("thing", r#"thing = 0x1p+1"#, "2.0").unwrap();
+    // Zero exponent.
+    validate_json_str("thing", r#"thing = 0x1.0p+0"#, "1.0").unwrap();
+    // Uppercase P.
+    validate_json_str("thing", r#"thing = 0x1.0P+0"#, "1.0").unwrap();
+    // Mismatch: 0x1.8p-1 = 0.75, not 0.5
+    validate_json_str("thing", r#"thing = 0x1.8p-1"#, "0.5").err_mismatch();
+}
+
+#[test]
+fn json_extension_rules_duplicate_rejected() {
+    // Two `=` rules with the same name is a structural error.
+    let cddl = "thing = int\nthing = tstr";
+    let result = validate_json_str("thing", cddl, "1");
+    result.err_structural();
+}
+
+#[test]
+fn json_undefined_never_matches_json() {
+    // JSON has no representation for CBOR `undefined`, so these should all fail.
+    validate_json_str("thing", r#"thing = undefined"#, "null").err_mismatch();
+    validate_json_str("thing", r#"thing = undefined"#, "false").err_mismatch();
+    validate_json_str("thing", r#"thing = undefined"#, r#""""#).err_mismatch();
+    validate_json_str("thing", r#"thing = #7.23"#, "null").err_mismatch();
+}
+
+#[test]
+fn json_choice_with_undefined_still_allows_other_options() {
+    // Even though undefined never matches JSON, other choice branches should work.
+    validate_json_str("thing", r#"thing = undefined / int"#, "7").unwrap();
+    validate_json_str("thing", r#"thing = undefined / tstr"#, r#""ok""#).unwrap();
+    validate_json_str("thing", r#"thing = undefined / int"#, "null").err_mismatch();
+}
+
+#[test]
+fn json_group_extension_accumulates_members() {
+    // `//=` should allow extended group choices to match the data.
+    let cddl = r#"
+        msg //= (tag: 1, value: int)
+        msg //= (tag: 2, value: tstr)
+        outer = { msg }
+    "#;
+    validate_json_str("outer", cddl, r#"{"tag": 1, "value": 42}"#).unwrap();
+    validate_json_str("outer", cddl, r#"{"tag": 2, "value": "ok"}"#).unwrap();
+    validate_json_str("outer", cddl, r#"{"tag": 3, "value": []}"#).err_mismatch();
+}

@@ -695,7 +695,11 @@ fn ai_matches_length(ai: Option<u64>, len: usize) -> bool {
 }
 
 fn is_f32_representable(value: f64) -> bool {
-    value.is_nan() || ((value as f32) as f64 == value)
+    // The cast-and-compare idiom is the standard way to test representability:
+    // if the round-trip through f32 is lossless, the value fits exactly.
+    #[allow(clippy::cast_possible_truncation)]
+    let as_f32 = value as f32;
+    value.is_nan() || (f64::from(as_f32) == value)
 }
 
 fn is_f16_representable(value: f64) -> bool {
@@ -705,6 +709,7 @@ fn is_f16_representable(value: f64) -> bool {
     if !is_f32_representable(value) {
         return false;
     }
+    #[allow(clippy::cast_possible_truncation)]
     let value = value as f32;
     f16_to_f32(f32_to_f16_bits(value)) == value
 }
@@ -732,6 +737,9 @@ fn f32_to_f16_bits(value: f32) -> u16 {
         }
         let mantissa = mant | 0x800000;
         let shift = 14 - exp16;
+        // `mantissa` has at most 24 significant bits; for shift in 14..=24 the
+        // result fits in 11 bits.
+        #[allow(clippy::cast_possible_truncation)]
         let mut half = (mantissa >> shift) as u16;
         if ((mantissa >> (shift - 1)) & 1) != 0 {
             half += 1;
@@ -739,6 +747,9 @@ fn f32_to_f16_bits(value: f32) -> u16 {
         return sign | half;
     }
 
+    // exp16 is in 1..=30 here (caught by the earlier `>= 0x1f` branch),
+    // and `mant >> 13` keeps 10 bits — both fit in u16.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let mut half = sign | ((exp16 as u16) << 10) | ((mant >> 13) as u16);
     if ((mant >> 12) & 1) != 0 {
         half += 1;
@@ -858,7 +869,7 @@ fn numeric_target_kind(node: &Node) -> Option<NumericTargetKind> {
         }
         Node::Representation(Representation {
             major: Some(7),
-            ai: Some(25 | 26 | 27),
+            ai: Some(25..=27),
         }) => Some(NumericTargetKind::Float),
         Node::Choice(choice) => {
             let mut saw_uint = false;

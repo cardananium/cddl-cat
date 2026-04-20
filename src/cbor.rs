@@ -125,6 +125,11 @@ impl TryFrom<CBOR_Value> for Value {
 }
 
 /// Validate already-parsed CBOR data against an already-parsed CDDL schema.
+///
+/// Note: [`ciborium::Value`] has no variant for the CBOR `undefined` simple
+/// value, so data that contains `undefined` cannot be validated via this
+/// entry point. Use [`validate_cbor_bytes`] if you need `undefined` support
+/// or byte-location error reporting.
 pub fn validate_cbor(
     rule_def: &RuleDef,
     value: &CBOR_Value,
@@ -135,6 +140,10 @@ pub fn validate_cbor(
 }
 
 /// Validate CBOR-encoded data against a specified rule in a UTF-8 CDDL schema.
+///
+/// On error, the returned [`ValidateError`] is enriched with the byte span
+/// of the offending value when possible. See [`ValidateError::byte_spans`]
+/// and [`ValidateError::anchor_spans`].
 pub fn validate_cbor_bytes(name: &str, cddl: &str, cbor: &[u8]) -> ValidateResult {
     // Parse the CDDL text and flatten it into IVT form.
     let flat_cddl = flatten_from_str(cddl)?;
