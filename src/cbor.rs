@@ -82,6 +82,9 @@ impl TryFrom<&CBOR_Value> for Value {
             CBOR_Value::Bool(b) => Value::Bool(*b),
             CBOR_Value::Integer(i) => Value::Integer((*i).into()),
             CBOR_Value::Float(f) => Value::from_float(*f),
+            CBOR_Value::Tag(tag, value) => {
+                Value::Tagged(*tag, Box::new(Value::try_from(value.as_ref())?))
+            }
             CBOR_Value::Bytes(b) => Value::Bytes(b.clone()),
             CBOR_Value::Text(t) => Value::Text(t.clone()),
             CBOR_Value::Array(a) => {

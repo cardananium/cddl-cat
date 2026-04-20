@@ -3,6 +3,8 @@
 use cddl_cat::cbor::validate_cbor_bytes;
 use cddl_cat::util::{ByteSpan, ErrorMatch};
 use cddl_cat::{ValidateError, ValidateResult};
+use ciborium::value::Integer;
+use ciborium::Value as CborValue;
 use serde::{Deserialize, Serialize};
 
 #[rustfmt::skip] // allow arbitrary indents for readability
@@ -76,6 +78,27 @@ fn validate_cbor_null() {
     validate_cbor_bytes("thing", cddl_input, cbor::INT_0).unwrap_err();
     let err = validate_cbor_bytes("thing", cddl_input, cbor::BOOL_FALSE).unwrap_err();
     assert_eq!(err.to_string(), "Mismatch(expected nil at bytes 0..1)");
+}
+
+#[test]
+fn validate_cbor_representation_types() {
+    let empty_map = cbor_to_vec(&std::collections::BTreeMap::<String, u8>::new()).unwrap();
+    let tenth = cbor_to_vec(&0.1f64).unwrap();
+    let huge = cbor_to_vec(&1e40f64).unwrap();
+
+    validate_cbor_bytes("thing", r#"thing = #"#, cbor::UNDEFINED).unwrap();
+    validate_cbor_bytes("thing", r#"thing = #4"#, cbor::ARRAY_EMPTY).unwrap();
+    validate_cbor_bytes("thing", r#"thing = #5"#, &empty_map).unwrap();
+    validate_cbor_bytes("thing", r#"thing = #0"#, cbor::INT_1).unwrap();
+    validate_cbor_bytes("thing", r#"thing = #1"#, cbor::NINT_1).unwrap();
+    validate_cbor_bytes("thing", r#"thing = #7.23"#, cbor::UNDEFINED).unwrap();
+    validate_cbor_bytes("thing", r#"thing = undefined"#, cbor::UNDEFINED).unwrap();
+
+    validate_cbor_bytes("thing", r#"thing = #4"#, &empty_map).err_mismatch();
+    validate_cbor_bytes("thing", r#"thing = #5"#, cbor::ARRAY_EMPTY).err_mismatch();
+    validate_cbor_bytes("thing", r#"thing = #7.23"#, cbor::NULL).err_mismatch();
+    validate_cbor_bytes("thing", r#"thing = float16"#, &tenth).err_mismatch();
+    validate_cbor_bytes("thing", r#"thing = float32"#, &huge).err_mismatch();
 }
 
 #[test]
@@ -246,6 +269,43 @@ fn validate_cbor_bytestring() {
 
     let cddl_input = r#"thing = h'01020304'"#;
     validate_cbor_bytes("thing", cddl_input, cbor::BYTES_1234).unwrap();
+}
+
+#[test]
+fn validate_cbor_tagged_data() {
+    let tagged_bytes =
+        cbor_to_vec(&CborValue::Tag(24, Box::new(CborValue::Bytes(vec![0x17])))).unwrap();
+
+    validate_cbor_bytes("thing", r#"thing = #6.24(bstr)"#, &tagged_bytes).unwrap();
+    validate_cbor_bytes("thing", r#"thing = #6.24"#, &tagged_bytes).unwrap();
+    validate_cbor_bytes("thing", r#"thing = #6(bstr)"#, &tagged_bytes).unwrap();
+
+    validate_cbor_bytes("thing", r#"thing = #6.32(tstr)"#, &tagged_bytes).err_mismatch();
+    validate_cbor_bytes("thing", r#"thing = #6.24(tstr)"#, &tagged_bytes).err_mismatch();
+    validate_cbor_bytes("thing", r#"thing = #6.24(bstr)"#, cbor::BYTES_123).err_mismatch();
+}
+
+#[test]
+fn validate_cbor_tagged_prelude_types() {
+    let tdate = cbor_to_vec(&CborValue::Tag(
+        0,
+        Box::new(CborValue::Text("2024-01-01T00:00:00Z".into())),
+    ))
+    .unwrap();
+    validate_cbor_bytes("thing", r#"thing = tdate"#, &tdate).unwrap();
+    validate_cbor_bytes("thing", r#"thing = uri"#, &tdate).err_mismatch();
+
+    let biguint = cbor_to_vec(&CborValue::Tag(2, Box::new(CborValue::Bytes(vec![0x01])))).unwrap();
+    validate_cbor_bytes("thing", r#"thing = biguint"#, &biguint).unwrap();
+    validate_cbor_bytes("thing", r#"thing = unsigned"#, &biguint).unwrap();
+    validate_cbor_bytes("thing", r#"thing = bstr"#, &biguint).err_mismatch();
+
+    let time = cbor_to_vec(&CborValue::Tag(
+        1,
+        Box::new(CborValue::Integer(Integer::from(1))),
+    ))
+    .unwrap();
+    validate_cbor_bytes("thing", r#"thing = time"#, &time).unwrap();
 }
 
 #[test]
@@ -1244,6 +1304,70 @@ fn cbor_control_regexp() {
     // This is an example from RFC8610 2.2.2
     let cddl_input = r#" nai = tstr .regexp "[A-Za-z0-9]+@[A-Za-z0-9]+(\\.[A-Za-z0-9]+)+" "#;
     validate_cbor_tstr("nai", cddl_input, "N1@CH57HF.4Znqe0.dYJRN.igjf").unwrap();
+}
+
+#[test]
+fn cbor_control_remaining() {
+    validate_cbor_bytes("thing", r#"thing = int .and (1..5)"#, cbor::INT_1).unwrap();
+    validate_cbor_bytes("thing", r#"thing = int .and (1..5)"#, cbor::INT_24).err_mismatch();
+
+    validate_cbor_bytes(
+        "thing",
+        r#"thing = $msg .within [0..255, * any]  $msg /= [3, "ok"]"#,
+        &cbor_to_vec(&vec![
+            CborValue::Integer(Integer::from(3)),
+            CborValue::Text("ok".into()),
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+
+    validate_cbor_bytes("thing", r#"thing = any .eq [1, 2]"#, cbor::ARRAY_12).unwrap();
+    validate_cbor_bytes("thing", r#"thing = any .eq [1, 2]"#, cbor::ARRAY_123).err_mismatch();
+
+    validate_cbor_bytes("thing", r#"thing = int .ne 1"#, cbor::INT_24).unwrap();
+    validate_cbor_bytes("thing", r#"thing = int .ne 1"#, cbor::INT_1).err_mismatch();
+
+    validate_cbor_bytes("thing", r#"thing = (int .gt 0) .default 1"#, cbor::INT_24).unwrap();
+    validate_cbor_bytes("thing", r#"thing = (int .gt 0) .default 1"#, cbor::INT_1).err_mismatch();
+
+    validate_cbor_bytes(
+        "thing",
+        r#"thing = uint .bits &(r: 2, w: 1, x: 0)"#,
+        b"\x07",
+    )
+    .unwrap();
+    validate_cbor_bytes(
+        "thing",
+        r#"thing = uint .bits &(r: 2, w: 1, x: 0)"#,
+        b"\x08",
+    )
+    .err_mismatch();
+
+    validate_cbor_bytes("thing", r#"thing = bytes .cborseq [1, 2]"#, b"\x42\x01\x02").unwrap();
+    validate_cbor_bytes("thing", r#"thing = bytes .cborseq [1, 2]"#, b"\x42\x01\x03")
+        .err_mismatch();
+}
+
+#[test]
+fn cbor_hexfloat_literal() {
+    let three = cbor_to_vec(&3.0f64).unwrap();
+    let neg_four = cbor_to_vec(&-4.0f64).unwrap();
+
+    validate_cbor_bytes("thing", r#"thing = 0x1.8p+1"#, &three).unwrap();
+    validate_cbor_bytes("thing", r#"thing = -0x1.0p+2"#, &neg_four).unwrap();
+    validate_cbor_bytes("thing", r#"thing = 0x1.8p+1"#, cbor::FLOAT_1_0).err_mismatch();
+}
+
+#[test]
+fn cbor_undefined_sockets_are_empty_choices() {
+    let empty_map = cbor_to_vec(&std::collections::BTreeMap::<String, u8>::new()).unwrap();
+
+    validate_cbor_bytes("thing", r#"thing = int / $plug"#, cbor::INT_1).unwrap();
+    validate_cbor_bytes("thing", r#"thing = $plug"#, cbor::INT_1).err_mismatch();
+
+    validate_cbor_bytes("thing", r#"thing = { * $$plug }"#, &empty_map).unwrap();
+    validate_cbor_bytes("thing", r#"thing = { $$plug }"#, &empty_map).err_mismatch();
 }
 
 #[test]

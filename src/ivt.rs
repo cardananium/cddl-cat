@@ -54,6 +54,8 @@ pub enum PreludeType {
     Any,
     /// Nil aka null: nothing.
     Nil,
+    /// Undefined simple value.
+    Undefined,
     /// A boolean value: true or false
     Bool,
     /// A positive or negative integer
@@ -346,6 +348,48 @@ pub struct Array {
     pub members: Vec<Node>,
 }
 
+/// A CBOR tagged-data item.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(missing_docs)]
+pub struct Tagged {
+    pub tag: Option<u64>,
+    pub item: Option<Box<Node>>,
+}
+
+impl fmt::Display for Tagged {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "#6")?;
+        if let Some(tag) = self.tag {
+            write!(f, ".{}", tag)?;
+        }
+        if let Some(item) = &self.item {
+            write!(f, "({})", item)?;
+        }
+        Ok(())
+    }
+}
+
+/// A CBOR representation selector such as `#`, `#4`, or `#7.25`.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(missing_docs)]
+pub struct Representation {
+    pub major: Option<u8>,
+    pub ai: Option<u64>,
+}
+
+impl fmt::Display for Representation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("#")?;
+        if let Some(major) = self.major {
+            write!(f, "{}", major)?;
+        }
+        if let Some(ai) = self.ai {
+            write!(f, ".{}", ai)?;
+        }
+        Ok(())
+    }
+}
+
 /// A range of numbers.
 ///
 /// Ranges can be defined as inclusive (`..`) or exclusive (`...`).
@@ -378,6 +422,8 @@ impl fmt::Display for Range {
 pub enum Control {
     /// Limit the size in bytes.
     Size(CtlOpSize),
+    /// Restrict which bits may be set.
+    Bits(CtlOpBits),
     /// Limit the numeric value by the upper bound (exclusive).
     Lt(CtlOpLt),
     /// Limit the numeric value by the upper bound (inclusive).
@@ -390,6 +436,18 @@ pub enum Control {
     Regexp(CtlOpRegexp),
     /// Validate a nested CBOR bytestring
     Cbor(CtlOpCbor),
+    /// Validate a nested CBOR sequence as an array.
+    CborSeq(CtlOpCborSeq),
+    /// Intersect two types.
+    And(CtlOpAnd),
+    /// Intersect two types, with subset intent.
+    Within(CtlOpWithin),
+    /// Require equality with a single value.
+    Eq(CtlOpEq),
+    /// Require inequality with a single value.
+    Ne(CtlOpNe),
+    /// Like `.ne`, but documents a defaulted value.
+    Default(CtlOpDefault),
 }
 
 /// Control Operator `.size`
@@ -408,6 +466,15 @@ pub struct CtlOpSize {
     pub target: Box<Node>,
     /// The size limit, in bytes.
     pub size: Box<Node>,
+}
+
+/// Control Operator `.bits`
+#[derive(Debug, Clone, PartialEq)]
+pub struct CtlOpBits {
+    /// The value being constrained.
+    pub target: Box<Node>,
+    /// The set of allowed bit numbers.
+    pub bits: Box<Node>,
 }
 
 /// Control Operator `.lt`
@@ -533,6 +600,58 @@ pub struct CtlOpCbor {
     pub(crate) node: Box<Node>,
 }
 
+/// Control Operator `.cborseq`
+#[derive(Debug, Clone, PartialEq)]
+pub struct CtlOpCborSeq {
+    /// The nested node to satisfy once the sequence is viewed as an array.
+    pub(crate) node: Box<Node>,
+}
+
+/// Control Operator `.and`
+#[derive(Debug, Clone, PartialEq)]
+pub struct CtlOpAnd {
+    /// The left-hand side type.
+    pub target: Box<Node>,
+    /// The right-hand side type.
+    pub and: Box<Node>,
+}
+
+/// Control Operator `.within`
+#[derive(Debug, Clone, PartialEq)]
+pub struct CtlOpWithin {
+    /// The left-hand side type.
+    pub target: Box<Node>,
+    /// The right-hand side type.
+    pub within: Box<Node>,
+}
+
+/// Control Operator `.eq`
+#[derive(Debug, Clone, PartialEq)]
+pub struct CtlOpEq {
+    /// The left-hand side type.
+    pub target: Box<Node>,
+    /// The right-hand side type.
+    pub value: Box<Node>,
+}
+
+/// Control Operator `.ne`
+#[derive(Debug, Clone, PartialEq)]
+pub struct CtlOpNe {
+    /// The left-hand side type.
+    pub target: Box<Node>,
+    /// The right-hand side type.
+    pub value: Box<Node>,
+}
+
+/// Control Operator `.default`
+#[derive(Debug, Clone, PartialEq)]
+pub struct CtlOpDefault {
+    /// The left-hand side type.
+    pub target: Box<Node>,
+    /// The right-hand side type.
+    pub value: Box<Node>,
+}
+
 /// Any node in the Intermediate Validation Tree.
 #[derive(Debug, Clone, PartialEq, IntoStaticStr)]
 #[allow(missing_docs)]
@@ -543,6 +662,8 @@ pub enum Node {
     Choice(Choice),
     Map(Map),
     Array(Array),
+    Tagged(Tagged),
+    Representation(Representation),
     Group(Group),
     KeyValue(KeyValue),
     Occur(Occur),
@@ -559,6 +680,8 @@ impl fmt::Display for Node {
             Node::Literal(l) => write!(f, "{}", l),
             Node::PreludeType(p) => write!(f, "{}", p),
             Node::KeyValue(kv) => write!(f, "{}", kv),
+            Node::Tagged(tagged) => write!(f, "{}", tagged),
+            Node::Representation(repr) => write!(f, "{}", repr),
             _ => {
                 let variant: &str = self.into();
                 write!(f, "{}", variant)

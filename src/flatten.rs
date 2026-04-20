@@ -36,8 +36,11 @@ pub fn slice_flatten_from_str(cddl_input: &str) -> FlattenResult<RulesWithString
 
 /// Convert an already-parsed cddl AST into a `(name, rules)` map.
 pub fn flatten(cddl: &ast::Cddl) -> FlattenResult<RulesByName> {
-    // This first pass generates a tree of Nodes from the AST.
-    cddl.rules.iter().map(flatten_rule).collect()
+    let mut rules = RulesByName::new();
+    for rule in &cddl.rules {
+        apply_rule(&mut rules, rule)?;
+    }
+    Ok(rules)
 }
 
 /// Convert an already-parsed cddl AST into a `(name, (rule, rule-string))` map.
@@ -45,32 +48,169 @@ pub fn flatten(cddl: &ast::Cddl) -> FlattenResult<RulesByName> {
 /// This works the same as `flatten`, but preserves a copy of the original
 /// CDDL text alongside the IVT.
 pub fn slice_flatten(cddl: &ast::CddlSlice) -> FlattenResult<RulesWithStrings> {
-    // This first pass generates a tree of Nodes from the AST.
-    cddl.rules
-        .iter()
-        .map(|(rule, s)| {
-            let (name, flat) = flatten_rule(rule)?;
-            // key = name, value = (Node, copy of cddl text slice)
-            Ok((name, (flat, s.clone())))
-        })
-        .collect()
+    let mut rules = RulesWithStrings::new();
+    for (rule, rule_text) in &cddl.rules {
+        apply_rule_with_source(&mut rules, rule, rule_text)?;
+    }
+    Ok(rules)
 }
 
 /// flatten an ast::Rule to an ivt::Node
 ///
 /// Returns (name, node) where the name is the name of the rule (which may
 /// be referenced in other places.
-fn flatten_rule(rule: &ast::Rule) -> FlattenResult<(String, RuleDef)> {
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum RuleStyle {
+    AssignType,
+    AssignGroup,
+    ExtendType,
+    ExtendGroup,
+}
+
+fn flatten_rule(rule: &ast::Rule) -> FlattenResult<(String, RuleDef, RuleStyle)> {
     use ast::RuleVal;
-    let node = match &rule.val {
-        RuleVal::AssignType(t) => flatten_type(t)?,
-        RuleVal::AssignGroup(g) => flatten_groupentry(g)?,
+    let (node, style) = match &rule.val {
+        RuleVal::AssignType(t) => (flatten_type(t)?, RuleStyle::AssignType),
+        RuleVal::AssignGroup(g) => (flatten_groupentry(g)?, RuleStyle::AssignGroup),
+        RuleVal::ExtendType(t) => (flatten_type(t)?, RuleStyle::ExtendType),
+        RuleVal::ExtendGroup(g) => (flatten_groupentry(g)?, RuleStyle::ExtendGroup),
     };
     let ruledef = RuleDef {
         generic_parms: rule.generic_parms.clone(),
         node,
     };
-    Ok((rule.name.clone(), ruledef))
+    Ok((rule.name.clone(), ruledef, style))
+}
+
+fn apply_rule(rules: &mut RulesByName, rule: &ast::Rule) -> FlattenResult<()> {
+    let (name, ruledef, style) = flatten_rule(rule)?;
+    merge_ruledef(rules, name, ruledef, style)
+}
+
+fn apply_rule_with_source(
+    rules: &mut RulesWithStrings,
+    rule: &ast::Rule,
+    rule_text: &str,
+) -> FlattenResult<()> {
+    let (name, ruledef, style) = flatten_rule(rule)?;
+    match rules.get_mut(&name) {
+        Some((existing, existing_text)) => {
+            merge_ruledefs(&name, existing, ruledef, style)?;
+            if style == RuleStyle::ExtendType || style == RuleStyle::ExtendGroup {
+                existing_text.push('\n');
+                existing_text.push_str(rule_text);
+            } else {
+                return Err(ValidateError::Structural(format!(
+                    "duplicate rule '{}'",
+                    name
+                )));
+            }
+        }
+        None => {
+            rules.insert(name, (ruledef, rule_text.to_string()));
+        }
+    }
+    Ok(())
+}
+
+fn merge_ruledef(
+    rules: &mut RulesByName,
+    name: String,
+    ruledef: RuleDef,
+    style: RuleStyle,
+) -> FlattenResult<()> {
+    match rules.get_mut(&name) {
+        Some(existing) => merge_ruledefs(&name, existing, ruledef, style),
+        None => {
+            rules.insert(name, ruledef);
+            Ok(())
+        }
+    }
+}
+
+fn merge_ruledefs(
+    name: &str,
+    existing: &mut RuleDef,
+    new: RuleDef,
+    style: RuleStyle,
+) -> FlattenResult<()> {
+    ensure_compatible_generics(existing, &new)?;
+    existing.node = match style {
+        RuleStyle::AssignType | RuleStyle::AssignGroup => {
+            return Err(ValidateError::Structural(format!(
+                "duplicate rule '{}'",
+                name
+            )))
+        }
+        RuleStyle::ExtendType => merge_type_nodes(existing.node.clone(), new.node),
+        RuleStyle::ExtendGroup => merge_group_nodes(existing.node.clone(), new.node),
+    }?;
+    Ok(())
+}
+
+fn ensure_compatible_generics(existing: &RuleDef, new: &RuleDef) -> FlattenResult<()> {
+    if existing.generic_parms == new.generic_parms {
+        Ok(())
+    } else {
+        Err(ValidateError::GenericError)
+    }
+}
+
+fn merge_type_nodes(existing: Node, extension: Node) -> FlattenResult<Node> {
+    let mut options = Vec::new();
+    append_type_options(&mut options, existing);
+    append_type_options(&mut options, extension);
+    Ok(match options.len() {
+        1 => options.pop().unwrap(),
+        _ => Node::Choice(Choice { options }),
+    })
+}
+
+fn append_type_options(options: &mut Vec<Node>, node: Node) {
+    match node {
+        Node::Choice(choice) => options.extend(choice.options),
+        other => options.push(other),
+    }
+}
+
+fn merge_group_nodes(existing: Node, extension: Node) -> FlattenResult<Node> {
+    let mut options = Vec::new();
+    append_group_options(&mut options, existing)?;
+    append_group_options(&mut options, extension)?;
+    Ok(Node::Group(Group {
+        members: vec![Node::Choice(Choice { options })],
+    }))
+}
+
+fn append_group_options(options: &mut Vec<Node>, node: Node) -> FlattenResult<()> {
+    match node {
+        Node::Group(group) => append_group_members(options, group.members),
+        other => options.push(Node::Group(Group {
+            members: vec![other],
+        })),
+    }
+    Ok(())
+}
+
+fn append_group_members(options: &mut Vec<Node>, members: Vec<Node>) {
+    if members.len() == 1 {
+        let mut iter = members.into_iter();
+        match iter.next().unwrap() {
+            Node::Choice(choice)
+                if choice
+                    .options
+                    .iter()
+                    .all(|node| matches!(node, Node::Group(_))) =>
+            {
+                options.extend(choice.options);
+            }
+            only => options.push(Node::Group(Group {
+                members: vec![only],
+            })),
+        }
+    } else {
+        options.push(Node::Group(Group { members }));
+    }
 }
 
 fn flatten_type(ty: &ast::Type) -> FlattenResult<Node> {
@@ -98,23 +238,22 @@ fn flatten_type1(ty1: &ast::Type1) -> FlattenResult<Node> {
 // Control operators are functions that further restrict an underlying
 // type.
 //
-// TODO:
-// .bits
-// .regexp
-// .cbor .cborseq
-// .within .and
-// .eq .ne. default
-// According to RFC 8610 3.8, new control operators may arrive later.
-//
 fn flatten_control(ctl: &ast::TypeControl) -> FlattenResult<Node> {
     let ctl_result = match ctl.op.as_str() {
         "size" => control_size(ctl)?,
+        "bits" => control_bits(ctl)?,
         "lt" => control_lt(ctl)?,
         "le" => control_le(ctl)?,
         "gt" => control_gt(ctl)?,
         "ge" => control_ge(ctl)?,
         "regexp" => control_regex(ctl)?,
         "cbor" => control_cbor(ctl)?,
+        "cborseq" => control_cborseq(ctl)?,
+        "and" => control_and(ctl)?,
+        "within" => control_within(ctl)?,
+        "eq" => control_eq(ctl)?,
+        "ne" => control_ne(ctl)?,
+        "default" => control_default(ctl)?,
         _ => return Err(ValidateError::Unsupported("control operator".into())),
     };
 
@@ -142,6 +281,16 @@ fn control_size(ctl: &ast::TypeControl) -> FlattenResult<Control> {
     Ok(Control::Size(CtlOpSize {
         target: Box::new(target),
         size: Box::new(size),
+    }))
+}
+
+fn control_bits(ctl: &ast::TypeControl) -> FlattenResult<Control> {
+    let target = flatten_type2(&ctl.target)?;
+    let bits = flatten_type2(&ctl.arg)?;
+
+    Ok(Control::Bits(CtlOpBits {
+        target: Box::new(target),
+        bits: Box::new(bits),
     }))
 }
 
@@ -246,11 +395,8 @@ fn control_regex(ctl: &ast::TypeControl) -> FlattenResult<Control> {
     let regexp_node = flatten_type2(&ctl.arg)?;
 
     // The target type must be a text string.
-    match target {
-        Node::PreludeType(PreludeType::Tstr) => {}
-        _ => {
-            return Err(ValidateError::Structural("bad regexp target type".into()));
-        }
+    if !is_tstr_node(&target) {
+        return Err(ValidateError::Structural("bad regexp target type".into()));
     }
 
     // The regular expression itself should be a literal string.
@@ -280,14 +426,67 @@ fn control_cbor(ctl: &ast::TypeControl) -> FlattenResult<Control> {
     let node = Box::new(flatten_type2(&ctl.arg)?);
 
     // The target type must be a byte string.
-    match target {
-        Node::PreludeType(PreludeType::Bstr) => {}
-        _ => {
-            return Err(ValidateError::Structural("bad .cbor target type".into()));
-        }
+    if !is_bstr_node(&target) {
+        return Err(ValidateError::Structural("bad .cbor target type".into()));
     }
 
     Ok(Control::Cbor(CtlOpCbor { node }))
+}
+
+fn control_cborseq(ctl: &ast::TypeControl) -> FlattenResult<Control> {
+    let target = flatten_type2(&ctl.target)?;
+    let node = Box::new(flatten_type2(&ctl.arg)?);
+
+    if !is_bstr_node(&target) {
+        return Err(ValidateError::Structural("bad .cborseq target type".into()));
+    }
+
+    Ok(Control::CborSeq(CtlOpCborSeq { node }))
+}
+
+fn control_and(ctl: &ast::TypeControl) -> FlattenResult<Control> {
+    let target = flatten_type2(&ctl.target)?;
+    let and = flatten_type2(&ctl.arg)?;
+    Ok(Control::And(CtlOpAnd {
+        target: Box::new(target),
+        and: Box::new(and),
+    }))
+}
+
+fn control_within(ctl: &ast::TypeControl) -> FlattenResult<Control> {
+    let target = flatten_type2(&ctl.target)?;
+    let within = flatten_type2(&ctl.arg)?;
+    Ok(Control::Within(CtlOpWithin {
+        target: Box::new(target),
+        within: Box::new(within),
+    }))
+}
+
+fn control_eq(ctl: &ast::TypeControl) -> FlattenResult<Control> {
+    let target = flatten_type2(&ctl.target)?;
+    let value = flatten_type2(&ctl.arg)?;
+    Ok(Control::Eq(CtlOpEq {
+        target: Box::new(target),
+        value: Box::new(value),
+    }))
+}
+
+fn control_ne(ctl: &ast::TypeControl) -> FlattenResult<Control> {
+    let target = flatten_type2(&ctl.target)?;
+    let value = flatten_type2(&ctl.arg)?;
+    Ok(Control::Ne(CtlOpNe {
+        target: Box::new(target),
+        value: Box::new(value),
+    }))
+}
+
+fn control_default(ctl: &ast::TypeControl) -> FlattenResult<Control> {
+    let target = flatten_type2(&ctl.target)?;
+    let value = flatten_type2(&ctl.arg)?;
+    Ok(Control::Default(CtlOpDefault {
+        target: Box::new(target),
+        value: Box::new(value),
+    }))
 }
 
 // The only way a range start or end can be specified is with a literal
@@ -351,41 +550,109 @@ fn flatten_type2(ty2: &ast::Type2) -> FlattenResult<Node> {
         Type2::Unwrap(r) => Ok(Node::Unwrap(flatten_rule_generic(r)?)),
         Type2::ChoiceifyInline(g) => flatten_choiceify_inline(g),
         Type2::Choiceify(r) => flatten_choiceify(r),
+        Type2::Tagged(tagged) => flatten_tagged(tagged),
+        Type2::Representation(repr) => Ok(Node::Representation(Representation {
+            major: repr.major,
+            ai: repr.ai,
+        })),
+    }
+}
+
+fn flatten_tagged(tagged: &ast::TypeTagged) -> FlattenResult<Node> {
+    let item = tagged
+        .item
+        .as_ref()
+        .map(flatten_type)
+        .transpose()?
+        .map(Box::new);
+    Ok(Node::Tagged(Tagged {
+        tag: tagged.tag,
+        item,
+    }))
+}
+
+fn is_bstr_node(node: &Node) -> bool {
+    matches!(node, Node::PreludeType(PreludeType::Bstr))
+        || matches!(
+            node,
+            Node::Representation(Representation {
+                major: Some(2),
+                ai: None,
+            })
+        )
+}
+
+fn is_tstr_node(node: &Node) -> bool {
+    matches!(node, Node::PreludeType(PreludeType::Tstr))
+        || matches!(
+            node,
+            Node::Representation(Representation {
+                major: Some(3),
+                ai: None,
+            })
+        )
+}
+
+fn tagged_node(tag: u64, item: Node) -> Node {
+    Node::Tagged(Tagged {
+        tag: Some(tag),
+        item: Some(Box::new(item)),
+    })
+}
+
+fn choice_nodes(options: Vec<Node>) -> Node {
+    match options.len() {
+        1 => options.into_iter().next().unwrap(),
+        _ => Node::Choice(Choice { options }),
     }
 }
 
 fn flatten_typename(name: &str) -> FlattenResult<Node> {
-    let unsupported = |s: &str| -> FlattenResult<Node> {
-        let msg = format!("prelude type '{}'", s);
-        Err(ValidateError::Unsupported(msg))
-    };
-
     let result = match name {
         "any" => Node::PreludeType(PreludeType::Any),
         "nil" | "null" => Node::PreludeType(PreludeType::Nil),
+        "undefined" => Node::PreludeType(PreludeType::Undefined),
         "bool" => Node::PreludeType(PreludeType::Bool),
         "false" => literal_bool(false),
         "true" => literal_bool(true),
         "int" => Node::PreludeType(PreludeType::Int),
         "uint" => Node::PreludeType(PreludeType::Uint),
         "nint" => Node::PreludeType(PreludeType::Nint),
+        "float16" => Node::Representation(Representation {
+            major: Some(7),
+            ai: Some(25),
+        }),
+        "float32" => Node::Representation(Representation {
+            major: Some(7),
+            ai: Some(26),
+        }),
+        "float64" => Node::Representation(Representation {
+            major: Some(7),
+            ai: Some(27),
+        }),
+        "float16-32" => choice_nodes(vec![
+            Node::Representation(Representation {
+                major: Some(7),
+                ai: Some(25),
+            }),
+            Node::Representation(Representation {
+                major: Some(7),
+                ai: Some(26),
+            }),
+        ]),
+        "float32-64" => choice_nodes(vec![
+            Node::Representation(Representation {
+                major: Some(7),
+                ai: Some(26),
+            }),
+            Node::Representation(Representation {
+                major: Some(7),
+                ai: Some(27),
+            }),
+        ]),
         "float" => Node::PreludeType(PreludeType::Float),
         "tstr" | "text" => Node::PreludeType(PreludeType::Tstr),
         "bstr" | "bytes" => Node::PreludeType(PreludeType::Bstr),
-
-        // FIXME: need to store the "additional information" bits that will
-        // preserve the expected floating-point size.  For now, just pretend
-        // that all floats are the same.
-        "float16" | "float32" | "float64" | "float16-32" | "float32-64" => {
-            Node::PreludeType(PreludeType::Float)
-        }
-
-        // The remaining prelude types are specified using CBOR (major, ai)
-        // pairs.  These types can only be used with CBOR (not JSON).
-
-        // FIXME: preserve more information about these types so that a JSON
-        // validator knows to reject them, and a CBOR validator has some chance
-        // at further validation.
 
         // CBOR types that are stored as "tstr":
         // tdate = #6.0(tstr)
@@ -394,40 +661,100 @@ fn flatten_typename(name: &str) -> FlattenResult<Node> {
         // b64legacy = #6.34(tstr)
         // regexp = #6.35(tstr)
         // mime-message = #6.36(tstr)
-        "tdate" | "uri" | "b64url" | "b64legacy" | "regexp" | "mime-message" => {
-            Node::PreludeType(PreludeType::Tstr)
-        }
+        "tdate" => tagged_node(0, Node::PreludeType(PreludeType::Tstr)),
+        "uri" => tagged_node(32, Node::PreludeType(PreludeType::Tstr)),
+        "b64url" => tagged_node(33, Node::PreludeType(PreludeType::Tstr)),
+        "b64legacy" => tagged_node(34, Node::PreludeType(PreludeType::Tstr)),
+        "regexp" => tagged_node(35, Node::PreludeType(PreludeType::Tstr)),
+        "mime-message" => tagged_node(36, Node::PreludeType(PreludeType::Tstr)),
 
         // CBOR types that are stored as "bstr":
         // biguint = #6.2(bstr)
         // bignint = #6.3(bstr)
         // encoded-cbor = #6.24(bstr)
-        "biguint" | "bignint" | "encoded-cbor" => Node::PreludeType(PreludeType::Bstr),
+        "biguint" => tagged_node(2, Node::PreludeType(PreludeType::Bstr)),
+        "bignint" => tagged_node(3, Node::PreludeType(PreludeType::Bstr)),
+        "encoded-cbor" => tagged_node(24, Node::PreludeType(PreludeType::Bstr)),
 
         // CBOR types that are stored as "any":
         // eb64url = #6.21(any)
         // eb64legacy = #6.22(any)
         // eb16 = #6.23(any)
         // cbor-any = #6.55799(any)
-        "eb64url" | "eb64legacy" | "eb16" | "cbor-any" => Node::PreludeType(PreludeType::Any),
+        "eb64url" => tagged_node(21, Node::PreludeType(PreludeType::Any)),
+        "eb64legacy" => tagged_node(22, Node::PreludeType(PreludeType::Any)),
+        "eb16" => tagged_node(23, Node::PreludeType(PreludeType::Any)),
+        "cbor-any" => tagged_node(55799, Node::PreludeType(PreludeType::Any)),
 
         // CBOR types that are stored as "number":
         // time = #6.1(number)
-        "time" => return unsupported(name),
+        "time" => tagged_node(
+            1,
+            choice_nodes(vec![
+                Node::PreludeType(PreludeType::Int),
+                Node::PreludeType(PreludeType::Float),
+            ]),
+        ),
 
         // CBOR types that are choices of other types:
         // bigint = biguint / bignint
         // integer = int / bigint
         // unsigned = uint / biguint
         // number = int / float
-        "bigint" | "integer" | "unsigned" | "number" => return unsupported(name),
+        "bigint" => choice_nodes(vec![
+            tagged_node(2, Node::PreludeType(PreludeType::Bstr)),
+            tagged_node(3, Node::PreludeType(PreludeType::Bstr)),
+        ]),
+        "integer" => choice_nodes(vec![
+            Node::PreludeType(PreludeType::Int),
+            choice_nodes(vec![
+                tagged_node(2, Node::PreludeType(PreludeType::Bstr)),
+                tagged_node(3, Node::PreludeType(PreludeType::Bstr)),
+            ]),
+        ]),
+        "unsigned" => choice_nodes(vec![
+            Node::PreludeType(PreludeType::Uint),
+            tagged_node(2, Node::PreludeType(PreludeType::Bstr)),
+        ]),
+        "number" => choice_nodes(vec![
+            Node::PreludeType(PreludeType::Int),
+            Node::PreludeType(PreludeType::Float),
+        ]),
 
         // Other miscellaneous prelude types:
         // decfrac = #6.4([e10: int, m: integer])
         // bigfloat = #6.5([e2: int, m: integer])
         // undefined = #7.23
-        "decfrac" | "bigfloat" | "undefined" => return unsupported(name),
-
+        "decfrac" => tagged_node(
+            4,
+            Node::Array(Array {
+                members: vec![
+                    Node::PreludeType(PreludeType::Int),
+                    choice_nodes(vec![
+                        Node::PreludeType(PreludeType::Int),
+                        choice_nodes(vec![
+                            tagged_node(2, Node::PreludeType(PreludeType::Bstr)),
+                            tagged_node(3, Node::PreludeType(PreludeType::Bstr)),
+                        ]),
+                    ]),
+                ],
+            }),
+        ),
+        "bigfloat" => tagged_node(
+            5,
+            Node::Array(Array {
+                members: vec![
+                    Node::PreludeType(PreludeType::Int),
+                    choice_nodes(vec![
+                        Node::PreludeType(PreludeType::Int),
+                        choice_nodes(vec![
+                            tagged_node(2, Node::PreludeType(PreludeType::Bstr)),
+                            tagged_node(3, Node::PreludeType(PreludeType::Bstr)),
+                        ]),
+                    ]),
+                ],
+            }),
+        ),
         // We failed to find this string in the standard prelude, so we will
         // assume it's a rule or group identifier.  No further validation is
         // done at this time.

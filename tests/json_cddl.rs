@@ -13,6 +13,21 @@ fn validate_json_null() {
 }
 
 #[test]
+fn validate_json_representation_types() {
+    validate_json_str("thing", r#"thing = #"#, "null").unwrap();
+    validate_json_str("thing", r#"thing = #4"#, "[]").unwrap();
+    validate_json_str("thing", r#"thing = #5"#, "{}").unwrap();
+    validate_json_str("thing", r#"thing = #0"#, "0").unwrap();
+    validate_json_str("thing", r#"thing = #1"#, "-1").unwrap();
+    validate_json_str("thing", r#"thing = #3"#, r#""x""#).unwrap();
+
+    validate_json_str("thing", r#"thing = #4"#, "{}").err_mismatch();
+    validate_json_str("thing", r#"thing = #5"#, "[]").err_mismatch();
+    validate_json_str("thing", r#"thing = #7.23"#, "null").err_mismatch();
+    validate_json_str("thing", r#"thing = undefined"#, "null").err_mismatch();
+}
+
+#[test]
 fn validate_json_bool() {
     let cddl_input = r#"thing = true"#;
     validate_json_str("thing", cddl_input, "true").unwrap();
@@ -44,8 +59,8 @@ fn validate_json_float() {
     validate_json_str("thing", cddl_input, "1.0").unwrap();
     validate_json_str("thing", cddl_input, "1e300").unwrap();
 
-    // TODO: check that large floats don't validate against a smaller size.
-    // We could try converting f64 to f23 and back to see if it changes.
+    validate_json_str("thing", r#"thing = float16"#, "0.1").err_mismatch();
+    validate_json_str("thing", r#"thing = float32"#, "1e40").err_mismatch();
 }
 
 #[test]
@@ -591,6 +606,55 @@ fn json_generic_socket_example() {
 }
 
 #[test]
+fn json_type_and_group_sockets() {
+    let cddl_input = r#"
+        $codec /= "json"
+        $codec /= "cbor"
+        thing = $codec
+    "#;
+    validate_json_str("thing", cddl_input, r#""json""#).unwrap();
+    validate_json_str("thing", cddl_input, r#""cbor""#).unwrap();
+    validate_json_str("thing", cddl_input, r#""xml""#).err_mismatch();
+
+    let cddl_input = r#"
+        $$plug //= (foo: int)
+        $$plug //= (bar: tstr)
+        thing = { $$plug }
+    "#;
+    validate_json_str("thing", cddl_input, r#"{ "foo": 7 }"#).unwrap();
+    validate_json_str("thing", cddl_input, r#"{ "bar": "x" }"#).unwrap();
+    validate_json_str("thing", cddl_input, r#"{ "baz": true }"#).err_mismatch();
+}
+
+#[test]
+fn json_type_and_group_extend() {
+    let cddl_input = r#"
+        scalar = int
+        scalar /= tstr
+        thing = scalar
+    "#;
+    validate_json_str("thing", cddl_input, "7").unwrap();
+    validate_json_str("thing", cddl_input, r#""seven""#).unwrap();
+    validate_json_str("thing", cddl_input, "true").err_mismatch();
+
+    let cddl_input = r#"
+        extra = (foo: int)
+        extra //= (bar: tstr)
+        thing = { extra }
+    "#;
+    validate_json_str("thing", cddl_input, r#"{ "foo": 7 }"#).unwrap();
+    validate_json_str("thing", cddl_input, r#"{ "bar": "x" }"#).unwrap();
+    validate_json_str("thing", cddl_input, r#"{ "baz": true }"#).err_mismatch();
+}
+
+#[test]
+fn json_tagged_types_require_cbor_tags() {
+    validate_json_str("thing", r#"thing = #6.24(bstr)"#, r#""AQ==""#).err_mismatch();
+    validate_json_str("thing", r#"thing = tdate"#, r#""2024-01-01T00:00:00Z""#).err_mismatch();
+    validate_json_str("thing", r#"thing = biguint"#, r#""AQ==""#).err_mismatch();
+}
+
+#[test]
 fn json_generic_name_overlap() {
     let cddl_input = r#"
         IP = [uint, uint, uint, uint]
@@ -1094,6 +1158,53 @@ fn json_control_regexp() {
 }
 
 #[test]
+fn json_control_remaining() {
+    validate_json_str("thing", r#"thing = int .and (1..5)"#, "3").unwrap();
+    validate_json_str("thing", r#"thing = int .and (1..5)"#, "7").err_mismatch();
+
+    validate_json_str(
+        "thing",
+        r#"thing = $msg .within [0..255, * any]  $msg /= [3, "ok"]"#,
+        r#"[3, "ok"]"#,
+    )
+    .unwrap();
+    validate_json_str(
+        "thing",
+        r#"thing = $msg .within [0..255, * any]  $msg /= [-1, "ok"]"#,
+        r#"[-1, "ok"]"#,
+    )
+    .err_mismatch();
+
+    validate_json_str("thing", r#"thing = any .eq [1, 2]"#, "[1, 2]").unwrap();
+    validate_json_str("thing", r#"thing = any .eq [1, 2]"#, "[2, 1]").err_mismatch();
+
+    validate_json_str("thing", r#"thing = int .ne 1"#, "2").unwrap();
+    validate_json_str("thing", r#"thing = int .ne 1"#, "1").err_mismatch();
+
+    validate_json_str("thing", r#"thing = (int .gt 0) .default 1"#, "2").unwrap();
+    validate_json_str("thing", r#"thing = (int .gt 0) .default 1"#, "1").err_mismatch();
+
+    validate_json_str("thing", r#"thing = uint .bits &(r: 2, w: 1, x: 0)"#, "7").unwrap();
+    validate_json_str("thing", r#"thing = uint .bits &(r: 2, w: 1, x: 0)"#, "8").err_mismatch();
+}
+
+#[test]
+fn json_hexfloat_literal() {
+    validate_json_str("thing", r#"thing = 0x1.8p+1"#, "3.0").unwrap();
+    validate_json_str("thing", r#"thing = -0x1.0p+2"#, "-4.0").unwrap();
+    validate_json_str("thing", r#"thing = 0x1.8p+1"#, "2.0").err_mismatch();
+}
+
+#[test]
+fn json_undefined_sockets_are_empty_choices() {
+    validate_json_str("thing", r#"thing = int / $plug"#, "1").unwrap();
+    validate_json_str("thing", r#"thing = $plug"#, "1").err_mismatch();
+
+    validate_json_str("thing", r#"thing = { * $$plug }"#, "{}").unwrap();
+    validate_json_str("thing", r#"thing = { $$plug }"#, "{}").err_mismatch();
+}
+
+#[test]
 fn json_infinite_recursion() {
     let cddl_input = r#"thing1 = thing2  thing2 = thing1"#;
     validate_json_str("thing1", cddl_input, "0").unwrap_err();
@@ -1146,29 +1257,26 @@ fn json_choiceify_map() {
     let json = r#"{"name": "Alice", "age": 33, "four": "X" }"#;
     validate_json_str("person", cddl_input, json).unwrap();
 
-    // FIXME: this doesn't work correctly
-    if false {
-        // Testing the inline choiceify
-        let cddl_input = r#"
-            person = { name: tstr, age: uint, &(aaa: bbb, ccc: ddd) }
-            aaa = ( one: tstr )
-            bbb = ( two: tstr )
-            ccc = ( three: tstr )
-            ddd = ( four: tstr )
-        "#;
-        let json = r#"{"name": "Alice", "age": 33 }"#;
-        validate_json_str("person", cddl_input, json).err_mismatch();
-        let json = r#"{"name": "Alice", "age": 33, "one": "X" }"#;
-        validate_json_str("person", cddl_input, json).err_mismatch();
-        let json = r#"{"name": "Alice", "age": 33, "two": "X" }"#;
-        validate_json_str("person", cddl_input, json).unwrap();
-        let json = r#"{"name": "Alice", "age": 33, "three": "X" }"#;
-        validate_json_str("person", cddl_input, json).err_mismatch();
-        let json = r#"{"name": "Alice", "age": 33, "four": "X" }"#;
-        validate_json_str("person", cddl_input, json).unwrap();
-        let json = r#"{"name": "Alice", "four": "X" }"#;
-        validate_json_str("person", cddl_input, json).err_mismatch();
-    }
+    // Testing the inline choiceify
+    let cddl_input = r#"
+        person = { name: tstr, age: uint, &(aaa: bbb, ccc: ddd) }
+        aaa = ( one: tstr )
+        bbb = ( two: tstr )
+        ccc = ( three: tstr )
+        ddd = ( four: tstr )
+    "#;
+    let json = r#"{"name": "Alice", "age": 33 }"#;
+    validate_json_str("person", cddl_input, json).err_mismatch();
+    let json = r#"{"name": "Alice", "age": 33, "one": "X" }"#;
+    validate_json_str("person", cddl_input, json).err_mismatch();
+    let json = r#"{"name": "Alice", "age": 33, "two": "X" }"#;
+    validate_json_str("person", cddl_input, json).unwrap();
+    let json = r#"{"name": "Alice", "age": 33, "three": "X" }"#;
+    validate_json_str("person", cddl_input, json).err_mismatch();
+    let json = r#"{"name": "Alice", "age": 33, "four": "X" }"#;
+    validate_json_str("person", cddl_input, json).unwrap();
+    let json = r#"{"name": "Alice", "four": "X" }"#;
+    validate_json_str("person", cddl_input, json).err_mismatch();
 
     // A group should be able to include another group by name.
     // FIXME: Also try this without the key "thing1", since it's ignored anyway.
@@ -1180,16 +1288,13 @@ fn json_choiceify_map() {
     let json = r#"{ "top": "yes", "choice1": 99 }"#;
     validate_json_str("map", cddl_input, json).unwrap();
 
-    // FIXME: this doesn't work when "groupb" is a value without a key.
-    if false {
-        let cddl_input = r#"
-            map = { top: tstr, &groupa }
-            groupa = ( groupb )
-            groupb = ( choice1: uint )
-        "#;
-        let json = r#"{ "top": "yes", "choice1": 99 }"#;
-        validate_json_str("map", cddl_input, json).unwrap();
-    }
+    let cddl_input = r#"
+        map = { top: tstr, &groupa }
+        groupa = ( groupb )
+        groupb = ( choice1: uint )
+    "#;
+    let json = r#"{ "top": "yes", "choice1": 99 }"#;
+    validate_json_str("map", cddl_input, json).unwrap();
 
     // FIXME: this doesn't work, due to the "groupb" addition.
     // I think it's because map validation doesn't correctly handle groups

@@ -85,37 +85,30 @@
 //! validate_cbor_bytes("person", cddl_input, &cbor_bytes).unwrap();
 //! ```
 //! Supported prelude types:
-//! - `any`, `uint`, `nint`, `int`, `bstr`, `bytes`, `tstr`, `text`
+//! - `any`, `uint`, `nint`, `int`, `bstr`, `bytes`, `tstr`, `text`, `undefined`
 //! - `float`, `float16`, `float32`, `float64`, `float16-32`, `float32-64`
-//!
-//! Note: float sizes are not validated.
 //!
 //! Supported CDDL features:
 //! - Basic prelude types (integers, floats, bool, nil, text strings, byte strings)
+//! - Derived prelude types such as `number`, `integer`, `unsigned`, `tdate`, `biguint`, `time`, `decfrac`, and `bigfloat`
 //! - Literal int, float, bool, UTF-8 text strings
+//! - Hexfloat literals (e.g. `0x1.921fb5p+1`)
 //! - Byte strings in UTF-8, hex, or base64
 //! - Arrays and maps
 //! - Rule lookups by name
 //! - Groups
 //! - Choices (using `/` or `//` syntax)
+//! - Type and group extension (`/=` and `//=`)
 //! - Occurrences (`?`, `*`, `+`, or `m*n`)
 //! - Ranges (e.g. `1..7` or `1...8`)
 //! - Unwrapping (`~`)
 //! - Turn a group into a choice (`&`)
+//! - Generic CBOR data-item selectors such as `#`, `#4`, `#7.23`, and `#7.25`
+//! - Tagged data using `#6`, `#6.n`, and `#6.n(type)`
 //! - Map keys with cut syntax (`^ =>`)
 //! - Generic types
-//! - Control operators `.cbor`, `.size`, `.lt`, `.le`, `.gt`, `.ge`, and `.regexp`
-//!
-//! Unimplemented CDDL features:
-//! - Extend type with `/=`
-//! - Extend group with `//=`
-//! - Type sockets with `$`
-//! - Group sockets with `$$`
-//! - Control operators other than those above (e.g. `.bits`, `.eq`, ...)
-//! - Group enumeration with `&`
-//! - Tagged data with `#`
-//! - Hexfloat literals (e.g. `0x1.921fb5p+1`)
-//! - Prelude types that invoke CBOR tags (e.g. `tdate` or `biguint`)
+//! - Type sockets (`$name`) and group sockets (`$$name`), including undefined sockets as empty choices
+//! - All RFC 8610 core control operators: `.size`, `.bits`, `.regexp`, `.cbor`, `.cborseq`, `.within`, `.and`, `.lt`, `.le`, `.gt`, `.ge`, `.eq`, `.ne`, and `.default`
 //!
 //! [RFC8610]: https://tools.ietf.org/html/rfc8610
 //! [CBOR]: https://cbor.io/

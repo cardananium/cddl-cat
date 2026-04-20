@@ -142,10 +142,30 @@ pub struct NameGeneric {
     pub generic_args: Vec<Type1>,
 }
 
+/// A CBOR tagged-data type.
+///
+/// `tag` is `None` for the generic `#6` form, or `Some(n)` for `#6.n`.
+/// `item` is present for the typed form `#6[.n](type)`.
+#[derive(Debug, PartialEq)]
+pub struct TypeTagged {
+    /// The exact CBOR tag number, if specified.
+    pub tag: Option<u64>,
+    /// The wrapped item type, if specified.
+    pub item: Option<Type>,
+}
+
+/// A CBOR representation type such as `#`, `#4`, or `#7.25`.
+#[derive(Debug, PartialEq)]
+pub struct TypeRepresentation {
+    /// The CBOR major type, if specified.
+    pub major: Option<u8>,
+    /// The CBOR additional information, if specified.
+    pub ai: Option<u64>,
+}
+
 /// Type2 is the main representation of a CDDL type.
 ///
 /// Note: not all type2 syntax is implemented.
-/// Types starting with `&`, `#` are not yet supported.
 ///
 /// CDDL ABNF grammar:
 /// ```text
@@ -157,9 +177,7 @@ pub struct NameGeneric {
 ///       / "~" S typename [genericarg]
 ///       / "&" S "(" S group S ")"
 ///       / "&" S groupname [genericarg]
-///       / "#" "6" ["." uint] "(" S type S ")"
-///       / "#" DIGIT ["." uint]
-///       / "#"
+///       / "#" "6" ["." uint] ["(" S type S ")"]
 /// ```
 #[derive(Debug, PartialEq)]
 #[allow(missing_docs)]
@@ -172,6 +190,8 @@ pub enum Type2 {
     Unwrap(NameGeneric),
     ChoiceifyInline(Group),
     Choiceify(NameGeneric),
+    Tagged(TypeTagged),
+    Representation(TypeRepresentation),
 }
 
 /// A CDDL type, with an additional range or control operator.
@@ -230,8 +250,6 @@ pub struct Type(pub Vec<Type1>);
 /// referenced by name by other rules, or even within the same rule.
 ///
 /// Note: `genericparm` is not yet supported.
-/// Note: "extend" assignment operators (`/=`,`//=`) are not yet supported.
-///
 /// CDDL ABNF grammar:
 /// ```text
 /// rule = typename [genericparm] S assignt S type
@@ -250,8 +268,6 @@ pub struct Rule {
 /// A rule's syntax tree, in either [`Type`] or [`GrpEnt`] form.
 ///
 /// Note: `genericparm` is not yet supported.
-/// Note: "extend" assignment operators (`/=`,`//=`) are not yet supported.
-///
 /// CDDL ABNF grammar:
 /// ```text
 /// rule = typename [genericparm] S assignt S type
@@ -263,7 +279,10 @@ pub enum RuleVal {
     AssignType(Type),
     /// A group assignment rule.
     AssignGroup(GrpEnt),
-    // TODO: /= and //= operators --> ExtendType(Type), ExtendGroup(GrpEnt)
+    /// A type extension rule using `/=`.
+    ExtendType(Type),
+    /// A group extension rule using `//=`.
+    ExtendGroup(GrpEnt),
 }
 
 /// A CDDL specification, containing multiple rule syntax trees.

@@ -307,6 +307,51 @@ fn parse_float(s: &str) -> Result<Value, CowParseError> {
     }
 }
 
+fn parse_hexfloat(s: &str) -> Result<Value, CowParseError> {
+    let (negative, rest) = if let Some(rest) = s.strip_prefix('-') {
+        (true, rest)
+    } else {
+        (false, s)
+    };
+    let rest = rest
+        .strip_prefix("0x")
+        .ok_or_else(|| parse_error(ErrorKind::MalformedFloat, s))?;
+    let (mantissa, exponent) = rest
+        .split_once(['p', 'P'])
+        .ok_or_else(|| parse_error(ErrorKind::MalformedFloat, s))?;
+    let exponent: i32 = exponent
+        .parse()
+        .map_err(|_| parse_error(ErrorKind::MalformedFloat, s))?;
+    let (whole, frac) = match mantissa.split_once('.') {
+        Some((whole, frac)) => (whole, Some(frac)),
+        None => (mantissa, None),
+    };
+    if whole.is_empty() {
+        return Err(parse_error(ErrorKind::MalformedFloat, s));
+    }
+
+    let mut value = 0.0f64;
+    for ch in whole.chars() {
+        let digit = ch
+            .to_digit(16)
+            .ok_or_else(|| parse_error(ErrorKind::MalformedFloat, s))?;
+        value = value * 16.0 + f64::from(digit);
+    }
+    if let Some(frac) = frac {
+        let mut place = 1.0 / 16.0;
+        for ch in frac.chars() {
+            let digit = ch
+                .to_digit(16)
+                .ok_or_else(|| parse_error(ErrorKind::MalformedFloat, s))?;
+            value += f64::from(digit) * place;
+            place /= 16.0;
+        }
+    }
+
+    let value = value * 2f64.powi(exponent);
+    Ok(Value::Float(if negative { -value } else { value }))
+}
+
 // A helper function for converting RawInt -> Value::Xint,
 // and mapping to the right error type
 fn parse_int(raw: RawInt) -> Result<Value, CowParseError> {
@@ -368,6 +413,19 @@ fn float_or_int(input: &str) -> JResult<&str, Value> {
             parse_int(firstint)
         }
     })(input)
+}
+
+// ["-"] "0x" 1*HEXDIG ["." 1*HEXDIG] "p" exponent
+fn hexfloat(input: &str) -> JResult<&str, Value> {
+    let f = recognizer(tuple((
+        opt(tag("-")),
+        tag("0x"),
+        hex_digit1,
+        opt(preceded(charx('.'), hex_digit1)),
+        one_of("pP"),
+        recognize(tuple((opt(one_of("+-")), digit1))),
+    )));
+    map_res_fail(f, |(recognized, _)| parse_hexfloat(recognized))(input)
 }
 
 // bytes = [bsqual] %x27 *BCHAR %x27
@@ -544,6 +602,7 @@ fn text_literal(input: &str) -> JResult<&str, String> {
 #[rustfmt::skip]
 fn value(input: &str) -> JResult<&str, Value> {
     alt((
+        hexfloat,
         float_or_int,
         map(text_literal, Value::Text),
         map(bytestring, Value::Bytes),
@@ -925,6 +984,57 @@ fn type2_choiceify_inline(input: &str) -> JResult<&str, Group> {
     (input)
 }
 
+// "#" "6" ["." uint] ["(" S type S ")"]
+#[rustfmt::skip]
+fn type2_tagged(input: &str) -> JResult<&str, TypeTagged> {
+    let f = tuple((
+        tag("#6"),
+        opt(preceded(charx('.'), uint_u64)),
+        opt(preceded(
+            ws,
+            delimited(
+                charx('('),
+                delimited(
+                    ws,
+                    ty,
+                    ws,
+                ),
+                charx(')')
+            )
+        )),
+    ));
+
+    map(f, |(_, tag, item)| TypeTagged { tag, item })
+    (input)
+}
+
+// "#" / "#" DIGIT ["." uint]
+#[rustfmt::skip]
+fn type2_representation(input: &str) -> JResult<&str, TypeRepresentation> {
+    let f = pair(
+        tag("#"),
+        opt(pair(
+            map_res(anychar, |c| match c {
+                '0'..='7' => Ok((c as u8) - b'0'),
+                _ => Err(parse_error(ErrorKind::Unparseable, input)),
+            }),
+            opt(preceded(charx('.'), uint_u64)),
+        ))
+    );
+
+    map(f, |(_, repr)| match repr {
+        Some((major, ai)) => TypeRepresentation {
+            major: Some(major),
+            ai,
+        },
+        None => TypeRepresentation {
+            major: None,
+            ai: None,
+        },
+    })
+    (input)
+}
+
 // type2 = value
 //       / typename [genericarg]
 //       / "(" S type S ")"
@@ -933,9 +1043,7 @@ fn type2_choiceify_inline(input: &str) -> JResult<&str, Group> {
 //       / "~" S typename [genericarg]
 //       / "&" S "(" S group S ")"
 //       / "&" S groupname [genericarg]
-//       / "#" "6" ["." uint] "(" S type S ")"
-//       / "#" DIGIT ["." uint]
-//       / "#"
+//       / "#" "6" ["." uint] ["(" S type S ")"]
 #[rustfmt::skip]
 fn type2(input: &str) -> JResult<&str, Type2> {
     alt((
@@ -947,6 +1055,8 @@ fn type2(input: &str) -> JResult<&str, Type2> {
         map(type2_unwrap, Type2::Unwrap),
         map(type2_choiceify_inline, Type2::ChoiceifyInline),
         map(type2_choiceify, Type2::Choiceify),
+        map(type2_tagged, Type2::Tagged),
+        map(type2_representation, Type2::Representation),
     ))
     (input)
 }
@@ -1042,18 +1152,35 @@ fn ty(input: &str) -> JResult<&str, Type> {
 //     assigng S grpent
 #[rustfmt::skip]
 fn rule_val(input: &str) -> JResult<&str, RuleVal> {
-    let f = separated_pair(
-        tag("="),
-        ws,
-        alt((
-            map(ty, RuleVal::AssignType),
-            map(grpent, RuleVal::AssignGroup)
-        ))
-    );
-    // We're just throwing away the operator for now, but we'll need it
-    // later when we implement extend operators /= //=
-    map(f, |(_op, val)| val )
-    (input)
+    alt((
+        map(
+            tuple((
+                tag("//="),
+                ws,
+                grpent,
+            )),
+            |(_, _, grpent)| RuleVal::ExtendGroup(grpent)
+        ),
+        map(
+            tuple((
+                tag("/="),
+                ws,
+                ty,
+            )),
+            |(_, _, ty)| RuleVal::ExtendType(ty)
+        ),
+        map(
+            tuple((
+                tag("="),
+                ws,
+                alt((
+                    map(ty, RuleVal::AssignType),
+                    map(grpent, RuleVal::AssignGroup)
+                ))
+            )),
+            |(_, _, val)| val
+        )
+    ))(input)
 }
 
 // genericparm = "<" S id S *("," S id S ) ">"
@@ -1713,6 +1840,65 @@ mod tests {
     }
 
     #[test]
+    fn tagged() {
+        assert_eq!(
+            type2("#6").unwrap().1,
+            Type2::Tagged(TypeTagged {
+                tag: None,
+                item: None,
+            })
+        );
+        assert_eq!(
+            type2("#6.24").unwrap().1,
+            Type2::Tagged(TypeTagged {
+                tag: Some(24),
+                item: None,
+            })
+        );
+        assert_eq!(
+            type2("#6.24(bstr)").unwrap().1,
+            Type2::Tagged(TypeTagged {
+                tag: Some(24),
+                item: Some(Type(vec![Type1::Simple(Type2::Typename(NameGeneric {
+                    name: "bstr".into(),
+                    generic_args: vec![],
+                }))])),
+            })
+        );
+    }
+
+    #[test]
+    fn representation() {
+        assert_eq!(
+            type2("#").unwrap().1,
+            Type2::Representation(TypeRepresentation {
+                major: None,
+                ai: None,
+            })
+        );
+        assert_eq!(
+            type2("#4").unwrap().1,
+            Type2::Representation(TypeRepresentation {
+                major: Some(4),
+                ai: None,
+            })
+        );
+        assert_eq!(
+            type2("#7.25").unwrap().1,
+            Type2::Representation(TypeRepresentation {
+                major: Some(7),
+                ai: Some(25),
+            })
+        );
+    }
+
+    #[test]
+    fn hexfloat_value() {
+        assert_eq!(value("0x1.8p+1").unwrap().1, Value::Float(3.0));
+        assert_eq!(value("-0x1.0p+2").unwrap().1, Value::Float(-4.0));
+    }
+
+    #[test]
     fn test_rule() {
         let result = rule("foo=bar").unwrap().1;
 
@@ -1745,6 +1931,29 @@ mod tests {
                 name: "message".into(),
                 generic_parms: vec_strings!["t", "v"],
                 val: RuleVal::AssignType(gen_array(vec!["t", "v"]).into())
+            }
+        );
+
+        let result = rule("foo /= bar / baz").unwrap().1;
+        assert_eq!(
+            result,
+            Rule {
+                name: "foo".into(),
+                generic_parms: vec![],
+                val: RuleVal::ExtendType(Type(vec!["bar".into(), "baz".into()])),
+            }
+        );
+
+        let result = rule("foo //= (bar, baz)").unwrap().1;
+        assert_eq!(
+            result,
+            Rule {
+                name: "foo".into(),
+                generic_parms: vec![],
+                val: RuleVal::ExtendGroup(GrpEnt {
+                    occur: None,
+                    val: GrpEntVal::Parenthesized(gen_group(vec!["bar", "baz"])),
+                })
             }
         );
     }

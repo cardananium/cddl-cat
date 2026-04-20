@@ -271,6 +271,19 @@ pub(crate) fn parse_cbor_indexed(bytes: &[u8]) -> Result<IndexedValue, ValidateE
     })
 }
 
+pub(crate) fn parse_cbor_sequence(bytes: &[u8]) -> Result<Vec<Value>, ValidateError> {
+    let mut decoder = Decoder::from(Cursor::new(bytes));
+    let mut index = LocationIndex::default();
+    let mut values = Vec::new();
+
+    while decoder.offset() < bytes.len() {
+        let parsed = parse_value(&mut decoder, None, &mut index)?;
+        values.push(parsed.value);
+    }
+
+    Ok(values)
+}
+
 fn try_parse_cbor_indexed(bytes: &[u8]) -> Option<IndexedValue> {
     parse_cbor_indexed(bytes).ok()
 }
@@ -289,18 +302,12 @@ fn parse_value(
         Header::Float(x) => Value::from_float(x),
         Header::Simple(simple::FALSE) => Value::Bool(false),
         Header::Simple(simple::TRUE) => Value::Bool(true),
-        Header::Simple(simple::NULL) | Header::Simple(simple::UNDEFINED) => Value::Null,
-        Header::Simple(simple) => {
-            return Err(ValidateError::ValueError(format!(
-                "unsupported CBOR simple value {} at byte {}",
-                simple, start
-            )))
-        }
+        Header::Simple(simple::NULL) => Value::Null,
+        Header::Simple(simple::UNDEFINED) => Value::Undefined,
+        Header::Simple(simple) => Value::Simple(simple),
         Header::Tag(tag) => {
-            return Err(ValidateError::ValueError(format!(
-                "unsupported CBOR tag {} at byte {}",
-                tag, start
-            )))
+            let inner = parse_value(decoder, path, index)?;
+            Value::Tagged(tag, Box::new(inner.value))
         }
         Header::Break => {
             return Err(ValidateError::ValueError(format!(

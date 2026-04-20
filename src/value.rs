@@ -16,9 +16,12 @@ use float_ord::FloatOrd;
 #[allow(missing_docs)]
 pub enum Value {
     Null,
+    Undefined,
     Bool(bool),
+    Simple(u8),
     Integer(i128),
     Float(FloatOrd<f64>),
+    Tagged(u64, Box<Value>),
     Bytes(Vec<u8>),
     Text(String),
     Array(Vec<Value>),
@@ -30,9 +33,12 @@ impl fmt::Debug for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Value::Null => write!(f, "Null"),
+            Value::Undefined => write!(f, "Undefined"),
             Value::Bool(x) => x.fmt(f),
+            Value::Simple(x) => f.debug_tuple("Simple").field(x).finish(),
             Value::Integer(x) => x.fmt(f),
             Value::Float(x) => x.0.fmt(f),
+            Value::Tagged(tag, value) => f.debug_tuple("Tagged").field(tag).field(value).finish(),
             Value::Bytes(x) => x.fmt(f),
             Value::Text(x) => x.fmt(f),
             Value::Array(x) => x.fmt(f),

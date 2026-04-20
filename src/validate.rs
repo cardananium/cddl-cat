@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::convert::TryInto;
 use std::mem::discriminant;
+use std::sync::LazyLock;
 
 use crate::context::LookupContext;
 use crate::ivt::*;
@@ -45,6 +46,22 @@ struct NodeContext<'a> {
     node: &'a Node,
     ctx: Context<'a>,
 }
+
+static EMPTY_TYPE_SOCKET: LazyLock<RuleDef> = LazyLock::new(|| RuleDef {
+    generic_parms: Vec::new(),
+    node: Node::Choice(Choice {
+        options: Vec::new(),
+    }),
+});
+
+static EMPTY_GROUP_SOCKET: LazyLock<RuleDef> = LazyLock::new(|| RuleDef {
+    generic_parms: Vec::new(),
+    node: Node::Group(Group {
+        members: vec![Node::Choice(Choice {
+            options: Vec::new(),
+        })],
+    }),
+});
 
 impl<'a> Context<'a> {
     // Set a maximum depth, to avoid infinite recursion in the case of
@@ -88,7 +105,14 @@ impl<'a> Context<'a> {
             return Ok(NodeContext { node, ctx });
         }
 
-        let rule_def: &RuleDef = self.lookup.lookup_rule(&rule.name)?;
+        let rule_def: &RuleDef = match self.lookup.lookup_rule(&rule.name) {
+            Ok(rule_def) => rule_def,
+            Err(ValidateError::MissingRule(_)) if rule.name.starts_with("$$") => {
+                &EMPTY_GROUP_SOCKET
+            }
+            Err(ValidateError::MissingRule(_)) if rule.name.starts_with('$') => &EMPTY_TYPE_SOCKET,
+            Err(err) => return Err(err),
+        };
 
         // Create a new context containing a new generic parameter map.
         let ctx = self.derive(rule_def, rule)?;
@@ -408,6 +432,8 @@ fn validate(value: &Value, node: &Node, ctx: &Context) -> ValidateResult {
         Node::Choice(c) => validate_choice(c, value, ctx),
         Node::Map(m) => validate_map(m, value, ctx),
         Node::Array(a) => validate_array(a, value, ctx),
+        Node::Tagged(tagged) => validate_tagged(tagged, value, ctx),
+        Node::Representation(repr) => validate_representation(repr, value, ctx),
         Node::Rule(r) => validate_rule(r, value, ctx),
         Node::Group(g) => validate_standalone_group(g, value, ctx),
         Node::KeyValue(_) => Err(ValidateError::Structural("unexpected KeyValue".into())),
@@ -484,6 +510,267 @@ fn validate_literal(literal: &Literal, value: &Value, ctx: &Context) -> Validate
     Err(ctx.mismatch(format!("{}", literal)))
 }
 
+fn validate_tagged(tagged: &Tagged, value: &Value, ctx: &Context) -> ValidateResult {
+    match value {
+        Value::Tagged(actual_tag, inner) => {
+            if let Some(expected_tag) = tagged.tag {
+                if *actual_tag != expected_tag {
+                    return Err(ctx.mismatch(format!("{}", tagged)));
+                }
+            }
+            match &tagged.item {
+                Some(item) => validate(inner, item, ctx),
+                None => Ok(()),
+            }
+        }
+        _ => Err(ctx.mismatch(format!("{}", tagged))),
+    }
+}
+
+fn validate_representation(repr: &Representation, value: &Value, ctx: &Context) -> ValidateResult {
+    match repr.major {
+        None => Ok(()),
+        Some(0) => validate_repr_uint(repr.ai, value, ctx, repr),
+        Some(1) => validate_repr_nint(repr.ai, value, ctx, repr),
+        Some(2) => validate_repr_bytes(repr.ai, value, ctx, repr),
+        Some(3) => validate_repr_text(repr.ai, value, ctx, repr),
+        Some(4) => validate_repr_array(repr.ai, value, ctx, repr),
+        Some(5) => validate_repr_map(repr.ai, value, ctx, repr),
+        Some(6) => validate_repr_tag(repr.ai, value, ctx, repr),
+        Some(7) => validate_repr_simple(repr.ai, value, ctx, repr),
+        Some(_) => Err(ctx.mismatch(format!("{}", repr))),
+    }
+}
+
+fn validate_repr_uint(
+    ai: Option<u64>,
+    value: &Value,
+    ctx: &Context,
+    repr: &Representation,
+) -> ValidateResult {
+    match value {
+        Value::Integer(integer) if *integer >= 0 => {
+            if ai_matches_unsigned(ai, *integer as u128) {
+                Ok(())
+            } else {
+                Err(ctx.mismatch(format!("{}", repr)))
+            }
+        }
+        _ => Err(ctx.mismatch(format!("{}", repr))),
+    }
+}
+
+fn validate_repr_nint(
+    ai: Option<u64>,
+    value: &Value,
+    ctx: &Context,
+    repr: &Representation,
+) -> ValidateResult {
+    match value {
+        Value::Integer(integer) if *integer < 0 => {
+            let encoded = (-1 - *integer) as u128;
+            if ai_matches_unsigned(ai, encoded) {
+                Ok(())
+            } else {
+                Err(ctx.mismatch(format!("{}", repr)))
+            }
+        }
+        _ => Err(ctx.mismatch(format!("{}", repr))),
+    }
+}
+
+fn validate_repr_bytes(
+    ai: Option<u64>,
+    value: &Value,
+    ctx: &Context,
+    repr: &Representation,
+) -> ValidateResult {
+    match value {
+        Value::Bytes(bytes) if ai_matches_length(ai, bytes.len()) => Ok(()),
+        Value::Bytes(_) => Err(ctx.mismatch(format!("{}", repr))),
+        _ => Err(ctx.mismatch(format!("{}", repr))),
+    }
+}
+
+fn validate_repr_text(
+    ai: Option<u64>,
+    value: &Value,
+    ctx: &Context,
+    repr: &Representation,
+) -> ValidateResult {
+    match value {
+        Value::Text(text) if ai_matches_length(ai, text.len()) => Ok(()),
+        Value::Text(_) => Err(ctx.mismatch(format!("{}", repr))),
+        _ => Err(ctx.mismatch(format!("{}", repr))),
+    }
+}
+
+fn validate_repr_array(
+    ai: Option<u64>,
+    value: &Value,
+    ctx: &Context,
+    repr: &Representation,
+) -> ValidateResult {
+    match value {
+        Value::Array(values) if ai_matches_length(ai, values.len()) => Ok(()),
+        Value::Array(_) => Err(ctx.mismatch(format!("{}", repr))),
+        _ => Err(ctx.mismatch(format!("{}", repr))),
+    }
+}
+
+fn validate_repr_map(
+    ai: Option<u64>,
+    value: &Value,
+    ctx: &Context,
+    repr: &Representation,
+) -> ValidateResult {
+    match value {
+        Value::Map(values) if ai_matches_length(ai, values.len()) => Ok(()),
+        Value::Map(_) => Err(ctx.mismatch(format!("{}", repr))),
+        _ => Err(ctx.mismatch(format!("{}", repr))),
+    }
+}
+
+fn validate_repr_tag(
+    ai: Option<u64>,
+    value: &Value,
+    ctx: &Context,
+    repr: &Representation,
+) -> ValidateResult {
+    match (ai, value) {
+        (None, Value::Tagged(_, _)) => Ok(()),
+        (Some(tag), Value::Tagged(actual, _)) if tag == *actual => Ok(()),
+        (_, _) => Err(ctx.mismatch(format!("{}", repr))),
+    }
+}
+
+fn validate_repr_simple(
+    ai: Option<u64>,
+    value: &Value,
+    ctx: &Context,
+    repr: &Representation,
+) -> ValidateResult {
+    let ok = match (ai, value) {
+        (
+            None,
+            Value::Bool(_) | Value::Null | Value::Undefined | Value::Simple(_) | Value::Float(_),
+        ) => true,
+        (Some(20), Value::Bool(false)) => true,
+        (Some(21), Value::Bool(true)) => true,
+        (Some(22), Value::Null) => true,
+        (Some(23), Value::Undefined) => true,
+        (Some(24), Value::Simple(simple)) => *simple >= 24,
+        (Some(0..=19), Value::Simple(simple)) => u64::from(*simple) == ai.unwrap(),
+        (Some(25), Value::Float(float)) => is_f16_representable(float.0),
+        (Some(26), Value::Float(float)) => is_f32_representable(float.0),
+        (Some(27), Value::Float(_)) => true,
+        _ => false,
+    };
+
+    if ok {
+        Ok(())
+    } else {
+        Err(ctx.mismatch(format!("{}", repr)))
+    }
+}
+
+fn ai_matches_unsigned(ai: Option<u64>, value: u128) -> bool {
+    match ai {
+        None => true,
+        Some(ai @ 0..=23) => value == ai as u128,
+        Some(24) => (24..=u8::MAX as u128).contains(&value),
+        Some(25) => ((u8::MAX as u128 + 1)..=u16::MAX as u128).contains(&value),
+        Some(26) => ((u16::MAX as u128 + 1)..=u32::MAX as u128).contains(&value),
+        Some(27) => ((u32::MAX as u128 + 1)..=u64::MAX as u128).contains(&value),
+        Some(_) => false,
+    }
+}
+
+fn ai_matches_length(ai: Option<u64>, len: usize) -> bool {
+    match ai {
+        None => true,
+        Some(31) => true,
+        Some(ai) => ai_matches_unsigned(Some(ai), len as u128),
+    }
+}
+
+fn is_f32_representable(value: f64) -> bool {
+    value.is_nan() || ((value as f32) as f64 == value)
+}
+
+fn is_f16_representable(value: f64) -> bool {
+    if value.is_nan() {
+        return true;
+    }
+    if !is_f32_representable(value) {
+        return false;
+    }
+    let value = value as f32;
+    f16_to_f32(f32_to_f16_bits(value)) == value
+}
+
+fn f32_to_f16_bits(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x7fffff;
+
+    if exp == 0xff {
+        if mant == 0 {
+            return sign | 0x7c00;
+        }
+        return sign | 0x7e00;
+    }
+
+    let exp16 = exp - 127 + 15;
+    if exp16 >= 0x1f {
+        return sign | 0x7c00;
+    }
+    if exp16 <= 0 {
+        if exp16 < -10 {
+            return sign;
+        }
+        let mantissa = mant | 0x800000;
+        let shift = 14 - exp16;
+        let mut half = (mantissa >> shift) as u16;
+        if ((mantissa >> (shift - 1)) & 1) != 0 {
+            half += 1;
+        }
+        return sign | half;
+    }
+
+    let mut half = sign | ((exp16 as u16) << 10) | ((mant >> 13) as u16);
+    if ((mant >> 12) & 1) != 0 {
+        half += 1;
+    }
+    half
+}
+
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits & 0x8000) as u32) << 16;
+    let exp = ((bits >> 10) & 0x1f) as u32;
+    let mant = (bits & 0x03ff) as u32;
+
+    let out = match (exp, mant) {
+        (0, 0) => sign,
+        (0, mant) => {
+            let mut mant = mant;
+            let mut exp = -14i32;
+            while (mant & 0x0400) == 0 {
+                mant <<= 1;
+                exp -= 1;
+            }
+            mant &= 0x03ff;
+            sign | (((exp + 127) as u32) << 23) | (mant << 13)
+        }
+        (0x1f, 0) => sign | 0x7f80_0000,
+        (0x1f, mant) => sign | 0x7f80_0000 | (mant << 13),
+        (exp, mant) => sign | ((exp + 112) << 23) | (mant << 13),
+    };
+
+    f32::from_bits(out)
+}
+
 // Find a specific key in the map and return that key plus a reference to its value.
 fn map_search_literal<'a>(
     literal: &Literal,
@@ -530,6 +817,8 @@ fn validate_prelude_type(ty: PreludeType, value: &Value, ctx: &Context) -> Valid
         (PreludeType::Any, _) => Ok(()),
         (PreludeType::Nil, Value::Null) => Ok(()),
         (PreludeType::Nil, _) => Err(ctx.mismatch("nil")),
+        (PreludeType::Undefined, Value::Undefined) => Ok(()),
+        (PreludeType::Undefined, _) => Err(ctx.mismatch("undefined")),
         (PreludeType::Bool, Value::Bool(_)) => Ok(()),
         (PreludeType::Bool, _) => Err(ctx.mismatch("bool")),
         (PreludeType::Int, Value::Integer(_)) => Ok(()),
@@ -544,6 +833,59 @@ fn validate_prelude_type(ty: PreludeType, value: &Value, ctx: &Context) -> Valid
         (PreludeType::Tstr, _) => Err(ctx.mismatch("tstr")),
         (PreludeType::Bstr, Value::Bytes(_)) => Ok(()),
         (PreludeType::Bstr, _) => Err(ctx.mismatch("bstr")),
+    }
+}
+
+#[derive(Copy, Clone)]
+enum NumericTargetKind {
+    Uint,
+    Nint,
+    Int,
+    Float,
+}
+
+fn numeric_target_kind(node: &Node) -> Option<NumericTargetKind> {
+    match node {
+        Node::PreludeType(PreludeType::Uint) => Some(NumericTargetKind::Uint),
+        Node::PreludeType(PreludeType::Nint) => Some(NumericTargetKind::Nint),
+        Node::PreludeType(PreludeType::Int) => Some(NumericTargetKind::Int),
+        Node::PreludeType(PreludeType::Float) => Some(NumericTargetKind::Float),
+        Node::Representation(Representation { major: Some(0), .. }) => {
+            Some(NumericTargetKind::Uint)
+        }
+        Node::Representation(Representation { major: Some(1), .. }) => {
+            Some(NumericTargetKind::Nint)
+        }
+        Node::Representation(Representation {
+            major: Some(7),
+            ai: Some(25 | 26 | 27),
+        }) => Some(NumericTargetKind::Float),
+        Node::Choice(choice) => {
+            let mut saw_uint = false;
+            let mut saw_nint = false;
+            let mut saw_float = false;
+
+            for option in &choice.options {
+                match numeric_target_kind(option)? {
+                    NumericTargetKind::Uint => saw_uint = true,
+                    NumericTargetKind::Nint => saw_nint = true,
+                    NumericTargetKind::Int => {
+                        saw_uint = true;
+                        saw_nint = true;
+                    }
+                    NumericTargetKind::Float => saw_float = true,
+                }
+            }
+
+            match (saw_uint, saw_nint, saw_float) {
+                (false, false, true) => Some(NumericTargetKind::Float),
+                (true, false, false) => Some(NumericTargetKind::Uint),
+                (false, true, false) => Some(NumericTargetKind::Nint),
+                (true, true, false) => Some(NumericTargetKind::Int),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
@@ -852,13 +1194,17 @@ fn validate_map_member(
         }
         Node::Choice(c) => validate_map_choice(&c.options, working_map, ctx),
         Node::Choiceify(r) => validate_map_choiceify(r, working_map, ctx),
-        Node::ChoiceifyInline(a) => validate_map_choice(&a.members, working_map, ctx),
+        Node::ChoiceifyInline(a) => validate_map_choiceify_members(&a.members, working_map, ctx),
 
         // I don't think any of these are possible using CDDL grammar.
         Node::Literal(_) => Err(ValidateError::Structural("literal map member".into())),
         Node::PreludeType(_) => Err(ValidateError::Structural("prelude type map member".into())),
+        Node::Representation(_) => Err(ValidateError::Structural(
+            "representation map member".into(),
+        )),
         Node::Map(_) => Err(ValidateError::Structural("map as map member".into())),
         Node::Array(_) => Err(ValidateError::Structural("array as map member".into())),
+        Node::Tagged(_) => Err(ValidateError::Structural("tagged map member".into())),
         Node::Range(_) => Err(ValidateError::Structural("range as map member".into())),
         Node::Control(_) => Err(ValidateError::Structural("control op as map member".into())),
     }
@@ -905,14 +1251,22 @@ fn validate_map_choiceify_members(
         let validate_result = match item {
             Node::KeyValue(kv) => {
                 // Even though we're in a map, the choicify operation
-                // throws away the keys on its immediate operand.
-                // validate against the value (which is presumably
-                // a group containing KeyValues)
-                validate_map_member(&kv.value, working_map, ctx)
+                // usually throws away the keys on its immediate operand.
+                // If that leaves us with something that makes no sense as a
+                // map member, fall back to validating the full KeyValue.
+                match validate_map_member(&kv.value, working_map, ctx) {
+                    Err(ValidateError::Structural(_)) => {
+                        validate_map_member(item, working_map, ctx)
+                    }
+                    other => other,
+                }
             }
             Node::Rule(rule) => {
-                // A group may include another group by name.
-                validate_map_choiceify(rule, working_map, ctx)
+                // In map context, the value of a choiceified group member may
+                // itself be a named group. Treat that referenced group as the
+                // choice item rather than recursively choiceifying it.
+                let NodeContext { node, ctx } = ctx.lookup_rule(rule)?;
+                validate_map_member(node, working_map, &ctx)
             }
             _ => {
                 // The flatten code will simplify a key-less KeyValue
@@ -1161,12 +1515,19 @@ where
 fn validate_control(ctl: &Control, value: &Value, ctx: &Context) -> ValidateResult {
     match ctl {
         Control::Size(ctl_size) => validate_control_size(ctl_size, value, ctx),
+        Control::Bits(ctl_bits) => validate_control_bits(ctl_bits, value, ctx),
         Control::Lt(ctl_lt) => validate_control_lt(ctl_lt, value, ctx),
         Control::Le(ctl_le) => validate_control_le(ctl_le, value, ctx),
         Control::Gt(ctl_gt) => validate_control_gt(ctl_gt, value, ctx),
         Control::Ge(ctl_ge) => validate_control_ge(ctl_ge, value, ctx),
         Control::Regexp(re) => validate_control_regexp(re, value, ctx),
         Control::Cbor(ctl_cbor) => validate_control_cbor(ctl_cbor, value, ctx),
+        Control::CborSeq(ctl_cborseq) => validate_control_cborseq(ctl_cborseq, value, ctx),
+        Control::And(ctl_and) => validate_control_and(ctl_and, value, ctx),
+        Control::Within(ctl_within) => validate_control_within(ctl_within, value, ctx),
+        Control::Eq(ctl_eq) => validate_control_eq(ctl_eq, value, ctx),
+        Control::Ne(ctl_ne) => validate_control_ne(ctl_ne, value, ctx),
+        Control::Default(ctl_default) => validate_control_default(ctl_default, value, ctx),
     }
 }
 
@@ -1174,6 +1535,17 @@ fn validate_control(ctl: &Control, value: &Value, ctx: &Context) -> ValidateResu
 fn validate_control_cbor(_ctl_cbor: &CtlOpCbor, _value: &Value, _ctx: &Context) -> ValidateResult {
     Err(ValidateError::Unsupported(
         "'.cbor' control operator; enable ciborium feature to support.".into(),
+    ))
+}
+
+#[cfg(not(feature = "ciborium"))]
+fn validate_control_cborseq(
+    _ctl_cborseq: &CtlOpCborSeq,
+    _value: &Value,
+    _ctx: &Context,
+) -> ValidateResult {
+    Err(ValidateError::Unsupported(
+        "'.cborseq' control operator; enable ciborium feature to support.".into(),
     ))
 }
 
@@ -1196,6 +1568,118 @@ fn validate_control_cbor(ctl_cbor: &CtlOpCbor, value: &Value, ctx: &Context) -> 
     }
 }
 
+#[cfg(feature = "ciborium")]
+fn validate_control_cborseq(
+    ctl_cborseq: &CtlOpCborSeq,
+    value: &Value,
+    ctx: &Context,
+) -> ValidateResult {
+    use crate::cbor_index::parse_cbor_sequence;
+
+    match value {
+        Value::Bytes(bytes) => {
+            let nested_value = Value::Array(parse_cbor_sequence(bytes)?);
+            let nested_ctx = ctx.in_embedded_cbor();
+            validate(&nested_value, ctl_cborseq.node.as_ref(), &nested_ctx)
+        }
+        _ => Err::<(), ValidateError>(ctx.mismatch("Bytes")),
+    }
+}
+
+fn validate_control_and(ctl: &CtlOpAnd, value: &Value, ctx: &Context) -> ValidateResult {
+    validate(value, ctl.target.as_ref(), ctx)?;
+    validate(value, ctl.and.as_ref(), ctx)
+}
+
+fn validate_control_within(ctl: &CtlOpWithin, value: &Value, ctx: &Context) -> ValidateResult {
+    validate(value, ctl.target.as_ref(), ctx)?;
+    validate(value, ctl.within.as_ref(), ctx)
+}
+
+fn validate_control_eq(ctl: &CtlOpEq, value: &Value, ctx: &Context) -> ValidateResult {
+    validate(value, ctl.target.as_ref(), ctx)?;
+    validate(value, ctl.value.as_ref(), ctx)
+}
+
+fn validate_control_ne(ctl: &CtlOpNe, value: &Value, ctx: &Context) -> ValidateResult {
+    validate(value, ctl.target.as_ref(), ctx)?;
+    match validate(value, ctl.value.as_ref(), ctx) {
+        Ok(()) => Err(ctx.mismatch("value not allowed by .ne")),
+        Err(e) if e.is_mismatch() => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn validate_control_default(ctl: &CtlOpDefault, value: &Value, ctx: &Context) -> ValidateResult {
+    validate(value, ctl.target.as_ref(), ctx)?;
+    match validate(value, ctl.value.as_ref(), ctx) {
+        Ok(()) => Err(ctx.mismatch("value not allowed by .default")),
+        Err(e) if e.is_mismatch() => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn validate_control_bits(ctl: &CtlOpBits, value: &Value, ctx: &Context) -> ValidateResult {
+    chase_rules(&ctl.target, ctx, |target_node| match target_node {
+        Node::PreludeType(PreludeType::Bstr)
+        | Node::Representation(Representation {
+            major: Some(2),
+            ai: None,
+        }) => validate_bits_bstr(ctl.bits.as_ref(), value, ctx),
+        Node::PreludeType(PreludeType::Uint)
+        | Node::Representation(Representation {
+            major: Some(0),
+            ai: None,
+        }) => validate_bits_uint(ctl.bits.as_ref(), value, ctx),
+        _ => Err(ValidateError::Structural(format!(
+            "bad .bits target type ({})",
+            target_node
+        ))),
+    })
+}
+
+fn validate_bits_allowed(bits: &Node, bit_number: usize, ctx: &Context) -> ValidateResult {
+    let bit_value = Value::Integer(bit_number as i128);
+    validate(&bit_value, bits, ctx)
+}
+
+fn validate_bits_bstr(bits: &Node, value: &Value, ctx: &Context) -> ValidateResult {
+    match value {
+        Value::Bytes(bytes) => {
+            for (byte_index, byte) in bytes.iter().enumerate() {
+                for bit_in_byte in 0..8u8 {
+                    if byte & (1 << bit_in_byte) != 0 {
+                        let bit_number = byte_index * 8 + bit_in_byte as usize;
+                        validate_bits_allowed(bits, bit_number, ctx)
+                            .map_err(|_| ctx.mismatch("bstr bits outside .bits mask"))?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Err(ctx.mismatch("bstr")),
+    }
+}
+
+fn validate_bits_uint(bits: &Node, value: &Value, ctx: &Context) -> ValidateResult {
+    match value {
+        Value::Integer(integer) if *integer >= 0 => {
+            let mut value = *integer as u128;
+            let mut bit_number = 0usize;
+            while value != 0 {
+                if value & 1 != 0 {
+                    validate_bits_allowed(bits, bit_number, ctx)
+                        .map_err(|_| ctx.mismatch("uint bits outside .bits mask"))?;
+                }
+                value >>= 1;
+                bit_number += 1;
+            }
+            Ok(())
+        }
+        _ => Err(ctx.mismatch("uint")),
+    }
+}
+
 fn validate_control_size(ctl: &CtlOpSize, value: &Value, ctx: &Context) -> ValidateResult {
     let size: Range = chase_rules(&ctl.size, ctx, normalize_size_range)?;
 
@@ -1203,9 +1687,21 @@ fn validate_control_size(ctl: &CtlOpSize, value: &Value, ctx: &Context) -> Valid
         // Ensure that the target node evaluates to some type that is
         // compatible with the .size operator, and then validate the size limit.
         match target_node {
-            Node::PreludeType(PreludeType::Uint) => validate_size_uint(&size, value, ctx),
-            Node::PreludeType(PreludeType::Tstr) => validate_size_tstr(&size, value, ctx),
-            Node::PreludeType(PreludeType::Bstr) => validate_size_bstr(&size, value, ctx),
+            Node::PreludeType(PreludeType::Uint)
+            | Node::Representation(Representation {
+                major: Some(0),
+                ai: None,
+            }) => validate_size_uint(&size, value, ctx),
+            Node::PreludeType(PreludeType::Tstr)
+            | Node::Representation(Representation {
+                major: Some(3),
+                ai: None,
+            }) => validate_size_tstr(&size, value, ctx),
+            Node::PreludeType(PreludeType::Bstr)
+            | Node::Representation(Representation {
+                major: Some(2),
+                ai: None,
+            }) => validate_size_bstr(&size, value, ctx),
             _ => {
                 let msg = format!("bad .size target type ({})", target_node);
 
@@ -1226,15 +1722,16 @@ fn validate_control_lt(ctl: &CtlOpLt, value: &Value, ctx: &Context) -> ValidateR
     })?;
 
     chase_rules(&ctl.target, ctx, |target_node| {
+        validate(value, target_node, ctx)?;
         // Ensure the target type is compatible with `.lt`, then validate.
-        match target_node {
-            Node::PreludeType(PreludeType::Uint) => validate_lt_uint(lt, value, ctx),
-            Node::PreludeType(PreludeType::Nint) => validate_lt_nint(lt, value, ctx),
-            Node::PreludeType(PreludeType::Int) => validate_lt_int(lt, value, ctx),
-            Node::PreludeType(PreludeType::Float) => Err(ValidateError::Structural(
+        match numeric_target_kind(target_node) {
+            Some(NumericTargetKind::Uint) => validate_lt_uint(lt, value, ctx),
+            Some(NumericTargetKind::Nint) => validate_lt_nint(lt, value, ctx),
+            Some(NumericTargetKind::Int) => validate_lt_int(lt, value, ctx),
+            Some(NumericTargetKind::Float) => Err(ValidateError::Structural(
                 ".lt for float is not supported yet".into(),
             )),
-            _ => {
+            None => {
                 let msg = format!("bad .lt target type ({})", target_node);
                 Err(ValidateError::Structural(msg))
             }
@@ -1253,15 +1750,16 @@ fn validate_control_le(ctl: &CtlOpLe, value: &Value, ctx: &Context) -> ValidateR
     })?;
 
     chase_rules(&ctl.target, ctx, |target_node| {
+        validate(value, target_node, ctx)?;
         // Ensure the target type is compatible with `.le`, then validate.
-        match target_node {
-            Node::PreludeType(PreludeType::Uint) => validate_le_uint(le, value, ctx),
-            Node::PreludeType(PreludeType::Nint) => validate_le_nint(le, value, ctx),
-            Node::PreludeType(PreludeType::Int) => validate_le_int(le, value, ctx),
-            Node::PreludeType(PreludeType::Float) => Err(ValidateError::Structural(
+        match numeric_target_kind(target_node) {
+            Some(NumericTargetKind::Uint) => validate_le_uint(le, value, ctx),
+            Some(NumericTargetKind::Nint) => validate_le_nint(le, value, ctx),
+            Some(NumericTargetKind::Int) => validate_le_int(le, value, ctx),
+            Some(NumericTargetKind::Float) => Err(ValidateError::Structural(
                 ".le for float is not supported yet".into(),
             )),
-            _ => {
+            None => {
                 let msg = format!("bad .le target type ({})", target_node);
                 Err(ValidateError::Structural(msg))
             }
@@ -1280,15 +1778,16 @@ fn validate_control_gt(ctl: &CtlOpGt, value: &Value, ctx: &Context) -> ValidateR
     })?;
 
     chase_rules(&ctl.target, ctx, |target_node| {
+        validate(value, target_node, ctx)?;
         // Ensure the target type is compatible with `.gt`, then validate.
-        match target_node {
-            Node::PreludeType(PreludeType::Uint) => validate_gt_uint(gt, value, ctx),
-            Node::PreludeType(PreludeType::Nint) => validate_gt_nint(gt, value, ctx),
-            Node::PreludeType(PreludeType::Int) => validate_gt_int(gt, value, ctx),
-            Node::PreludeType(PreludeType::Float) => Err(ValidateError::Structural(
+        match numeric_target_kind(target_node) {
+            Some(NumericTargetKind::Uint) => validate_gt_uint(gt, value, ctx),
+            Some(NumericTargetKind::Nint) => validate_gt_nint(gt, value, ctx),
+            Some(NumericTargetKind::Int) => validate_gt_int(gt, value, ctx),
+            Some(NumericTargetKind::Float) => Err(ValidateError::Structural(
                 ".gt for float is not supported yet".into(),
             )),
-            _ => {
+            None => {
                 let msg = format!("bad .gt target type ({})", target_node);
                 Err(ValidateError::Structural(msg))
             }
@@ -1307,15 +1806,16 @@ fn validate_control_ge(ctl: &CtlOpGe, value: &Value, ctx: &Context) -> ValidateR
     })?;
 
     chase_rules(&ctl.target, ctx, |target_node| {
+        validate(value, target_node, ctx)?;
         // Ensure the target type is compatible with `.ge`, then validate.
-        match target_node {
-            Node::PreludeType(PreludeType::Uint) => validate_ge_uint(ge, value, ctx),
-            Node::PreludeType(PreludeType::Nint) => validate_ge_nint(ge, value, ctx),
-            Node::PreludeType(PreludeType::Int) => validate_ge_int(ge, value, ctx),
-            Node::PreludeType(PreludeType::Float) => Err(ValidateError::Structural(
+        match numeric_target_kind(target_node) {
+            Some(NumericTargetKind::Uint) => validate_ge_uint(ge, value, ctx),
+            Some(NumericTargetKind::Nint) => validate_ge_nint(ge, value, ctx),
+            Some(NumericTargetKind::Int) => validate_ge_int(ge, value, ctx),
+            Some(NumericTargetKind::Float) => Err(ValidateError::Structural(
                 ".ge for float is not supported yet".into(),
             )),
-            _ => {
+            None => {
                 let msg = format!("bad .ge target type ({})", target_node);
                 Err(ValidateError::Structural(msg))
             }
