@@ -1256,8 +1256,10 @@ fn cbor_parse_error_reports_byte_offset() {
     let err = validate_cbor_bytes("thing", cddl_input, b"\x82\x01").unwrap_err();
     assert_eq!(
         err.to_string(),
-        "ValueError(unexpected end of CBOR input at byte 2)"
+        "InputParse(unexpected end of CBOR input at bytes 2..2)"
     );
+    // Structured accessors should work the same way they do for mismatches.
+    assert_byte_spans(&err, &[(2, 2)]);
 }
 
 #[track_caller]
@@ -1647,26 +1649,52 @@ fn cbor_trailing_data_error() {
     // and the second is treated as trailing data for the single-item API.
     let err = validate_cbor_bytes("thing", r#"thing = int"#, b"\x01\x02").unwrap_err();
     assert!(
-        matches!(err, ValidateError::ValueError(ref msg) if msg.contains("trailing CBOR data")),
+        matches!(err, ValidateError::InputParse { ref message, .. } if message.contains("trailing CBOR data")),
         "unexpected error: {:?}",
         err
     );
-    assert!(err.to_string().contains("byte 1"));
+    // Trailing span covers the unconsumed tail.
+    assert_byte_spans(&err, &[(1, 2)]);
 }
 
 #[test]
 fn cbor_invalid_input_errors() {
-    // Zero bytes — unexpected EOF.
+    // Zero bytes — unexpected EOF at position 0.
     let err = validate_cbor_bytes("thing", r#"thing = int"#, b"").unwrap_err();
-    assert!(matches!(err, ValidateError::ValueError(_)));
+    assert!(matches!(err, ValidateError::InputParse { .. }));
+    assert_byte_spans(&err, &[(0, 0)]);
 
-    // Truncated array header.
+    // Truncated array header: needed byte 2 but input was 2 bytes long.
     let err = validate_cbor_bytes("thing", r#"thing = [int, int]"#, b"\x82\x01").unwrap_err();
-    assert!(err.to_string().contains("byte"));
+    assert_byte_spans(&err, &[(2, 2)]);
 
-    // A bare `break` token is not valid at the top level.
+    // A bare `break` token is not valid at the top level; it sits at byte 0.
     let err = validate_cbor_bytes("thing", r#"thing = int"#, b"\xff").unwrap_err();
-    assert!(matches!(err, ValidateError::ValueError(_)));
+    assert!(
+        matches!(err, ValidateError::InputParse { ref message, .. } if message.contains("break")),
+        "unexpected error: {:?}",
+        err
+    );
+    assert_byte_spans(&err, &[(0, 1)]);
+
+    // Reserved additional-info (ai=28) is invalid CBOR syntax.
+    let err = validate_cbor_bytes("thing", r#"thing = int"#, b"\x1c").unwrap_err();
+    assert!(
+        matches!(err, ValidateError::InputParse { ref message, .. } if message.contains("syntax")),
+        "unexpected error: {:?}",
+        err
+    );
+    assert_byte_spans(&err, &[(0, 1)]);
+
+    // Invalid UTF-8 inside a text string: the span covers the whole text value.
+    // 0x62 = text, length 2; then two bytes that aren't valid UTF-8.
+    let err = validate_cbor_bytes("thing", r#"thing = tstr"#, b"\x62\xff\xff").unwrap_err();
+    assert!(
+        matches!(err, ValidateError::InputParse { ref message, .. } if message.contains("UTF-8")),
+        "unexpected error: {:?}",
+        err
+    );
+    assert_byte_spans(&err, &[(0, 3)]);
 }
 
 #[test]

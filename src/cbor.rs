@@ -141,9 +141,12 @@ pub fn validate_cbor(
 
 /// Validate CBOR-encoded data against a specified rule in a UTF-8 CDDL schema.
 ///
-/// On error, the returned [`ValidateError`] is enriched with the byte span
-/// of the offending value when possible. See [`ValidateError::byte_spans`]
-/// and [`ValidateError::anchor_spans`].
+/// On error, the returned [`ValidateError`] carries a byte location whenever
+/// the library can identify one: for validation mismatches
+/// ([`ValidateError::Mismatch`], [`ValidateError::MapCut`]) and for low-level
+/// CBOR decoding failures ([`ValidateError::InputParse`]). Use
+/// [`ValidateError::byte_spans`] / [`ValidateError::anchor_spans`] to read
+/// them programmatically.
 pub fn validate_cbor_bytes(name: &str, cddl: &str, cbor: &[u8]) -> ValidateResult {
     // Parse the CDDL text and flatten it into IVT form.
     let flat_cddl = flatten_from_str(cddl)?;

@@ -116,6 +116,18 @@ pub enum ValidateError {
     /// A data value that can't be validated by CDDL.
     #[error("ValueError({0})")]
     ValueError(String),
+    /// A low-level error parsing the input encoding (e.g. CBOR).
+    ///
+    /// Unlike [`ValidateError::Mismatch`], this fires before validation
+    /// starts: the input itself is malformed. The structured `byte_location`
+    /// points at the byte (or zero-width position) where decoding failed.
+    #[error("InputParse({message} at bytes {byte_location})")]
+    InputParse {
+        /// Human-readable description of the parse failure.
+        message: String,
+        /// Byte location where decoding failed.
+        byte_location: ByteLocation,
+    },
     /// A generic type parameter was used incorrectly.
     #[error("GenericError")]
     GenericError,
@@ -195,9 +207,17 @@ impl ValidateError {
             .and_then(|m| m.path.as_ref().map(ToString::to_string))
     }
 
-    /// Exact byte location for mismatch-style errors, when known.
+    /// Exact byte location for errors that carry one.
+    ///
+    /// This covers both [`ValidateError::Mismatch`]/[`ValidateError::MapCut`]
+    /// (validation mismatches with an exact offending span) and
+    /// [`ValidateError::InputParse`] (low-level decode errors).
     pub fn byte_location(&self) -> Option<&ByteLocation> {
-        self.mismatch_ref().and_then(|m| m.byte_location.as_ref())
+        match self {
+            ValidateError::Mismatch(m) | ValidateError::MapCut(m) => m.byte_location.as_ref(),
+            ValidateError::InputParse { byte_location, .. } => Some(byte_location),
+            _ => None,
+        }
     }
 
     /// Fallback byte location near the missing or inferred node, when known.
@@ -205,7 +225,7 @@ impl ValidateError {
         self.mismatch_ref().and_then(|m| m.anchor_location.as_ref())
     }
 
-    /// Exact byte spans for mismatch-style errors, when known.
+    /// Exact byte spans for errors that carry a location.
     pub fn byte_spans(&self) -> Option<&[ByteSpan]> {
         self.byte_location().map(ByteLocation::spans)
     }

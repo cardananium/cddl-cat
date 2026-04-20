@@ -260,10 +260,10 @@ pub(crate) fn parse_cbor_indexed(bytes: &[u8]) -> Result<IndexedValue, ValidateE
     let parsed = parse_value(&mut decoder, Some(&root_path), &mut index)?;
     let trailing_offset = decoder.offset();
     if trailing_offset != bytes.len() {
-        return Err(ValidateError::ValueError(format!(
-            "trailing CBOR data at byte {}",
-            trailing_offset
-        )));
+        return Err(parse_err(
+            "trailing CBOR data",
+            ByteLocation::single(trailing_offset, bytes.len()),
+        ));
     }
     Ok(IndexedValue {
         value: parsed.value,
@@ -312,20 +312,24 @@ fn parse_value(
             Value::Tagged(tag, Box::new(inner.value))
         }
         Header::Break => {
-            return Err(ValidateError::ValueError(format!(
-                "unexpected CBOR break at byte {}",
-                start
-            )))
+            return Err(parse_err(
+                "unexpected CBOR break",
+                ByteLocation::single(start, start + 1),
+            ))
         }
         Header::Bytes(len) => {
-            let (bytes, spans) = read_chunked(decoder, len, ChunkKind::Bytes, start)?;
+            let (bytes, spans) = read_chunked(decoder, len, ChunkKind::Bytes)?;
             embedded_bytes = Some((bytes.clone(), ByteSource::new(spans)));
             Value::Bytes(bytes)
         }
         Header::Text(len) => {
-            let (bytes, _) = read_chunked(decoder, len, ChunkKind::Text, start)?;
+            let (bytes, _) = read_chunked(decoder, len, ChunkKind::Text)?;
+            let value_end = decoder.offset();
             let text = String::from_utf8(bytes).map_err(|_| {
-                ValidateError::ValueError(format!("invalid UTF-8 text string at byte {}", start))
+                parse_err(
+                    "invalid UTF-8 text string",
+                    ByteLocation::single(start, value_end),
+                )
             })?;
             Value::Text(text)
         }
@@ -419,7 +423,6 @@ fn read_chunked(
     decoder: &mut CborDecoder<'_>,
     len: Option<usize>,
     kind: ChunkKind,
-    offset: usize,
 ) -> Result<(Vec<u8>, Vec<ByteSpan>), ValidateError> {
     match len {
         Some(len) => {
@@ -438,17 +441,16 @@ fn read_chunked(
                 match kind.matches(header) {
                     Some(segment_len) => {
                         let (mut more_bytes, mut more_spans) =
-                            read_chunked(decoder, segment_len, kind, segment_offset)?;
+                            read_chunked(decoder, segment_len, kind)?;
                         bytes.append(&mut more_bytes);
                         spans.append(&mut more_spans);
                     }
                     None if matches!(header, Header::Break) => break,
                     None => {
-                        return Err(ValidateError::ValueError(format!(
-                            "invalid {} chunk at byte {}",
-                            kind.label(),
-                            offset
-                        )))
+                        return Err(parse_err(
+                            format!("invalid {} chunk", kind.label()),
+                            ByteLocation::single(segment_offset, segment_offset + 1),
+                        ))
                     }
                 }
             }
@@ -477,18 +479,33 @@ fn pull_header(decoder: &mut CborDecoder<'_>) -> Result<(usize, Header), Validat
 
 fn decode_error(error: CborError<IoError>, fallback_offset: usize) -> ValidateError {
     match error {
-        CborError::Syntax(offset) => {
-            ValidateError::ValueError(format!("invalid CBOR syntax at byte {}", offset))
-        }
+        CborError::Syntax(offset) => parse_err(
+            "invalid CBOR syntax",
+            ByteLocation::single(offset, offset + 1),
+        ),
         CborError::Io(error) => io_error(error, fallback_offset),
     }
 }
 
 fn io_error(error: IoError, offset: usize) -> ValidateError {
-    let message = if error.kind() == ErrorKind::UnexpectedEof {
-        format!("unexpected end of CBOR input at byte {}", offset)
+    let (message, location) = if error.kind() == ErrorKind::UnexpectedEof {
+        // EOF: zero-width span at the position where more data was expected.
+        (
+            "unexpected end of CBOR input".to_string(),
+            ByteLocation::single(offset, offset),
+        )
     } else {
-        format!("CBOR read error at byte {}: {}", offset, error)
+        (
+            format!("CBOR read error: {}", error),
+            ByteLocation::single(offset, offset + 1),
+        )
     };
-    ValidateError::ValueError(message)
+    parse_err(message, location)
+}
+
+fn parse_err(message: impl Into<String>, byte_location: ByteLocation) -> ValidateError {
+    ValidateError::InputParse {
+        message: message.into(),
+        byte_location,
+    }
 }
