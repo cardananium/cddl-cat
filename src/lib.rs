@@ -129,6 +129,7 @@ pub mod context;
 pub mod flatten;
 pub mod ivt;
 pub mod parser;
+pub(crate) mod path;
 pub mod util;
 #[doc(inline)]
 pub use util::{ValidateError, ValidateResult};
@@ -137,6 +138,8 @@ pub mod value;
 
 #[cfg(feature = "ciborium")]
 pub mod cbor;
+#[cfg(feature = "ciborium")]
+pub(crate) mod cbor_index;
 #[cfg(feature = "ciborium")]
 #[doc(inline)]
 pub use cbor::{validate_cbor, validate_cbor_bytes};

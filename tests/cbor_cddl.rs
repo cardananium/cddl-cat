@@ -1,8 +1,8 @@
 #![cfg(feature = "ciborium")]
 
 use cddl_cat::cbor::validate_cbor_bytes;
-use cddl_cat::util::ErrorMatch;
-use cddl_cat::ValidateResult;
+use cddl_cat::util::{ByteSpan, ErrorMatch};
+use cddl_cat::{ValidateError, ValidateResult};
 use serde::{Deserialize, Serialize};
 
 #[rustfmt::skip] // allow arbitrary indents for readability
@@ -53,13 +53,29 @@ fn cbor_to_vec(value: &impl Serialize) -> Result<Vec<u8>, ciborium::ser::Error<s
     Ok(result)
 }
 
+fn assert_byte_spans(err: &ValidateError, expected: &[(usize, usize)]) {
+    let expected: Vec<_> = expected
+        .iter()
+        .map(|(start, end)| ByteSpan::new(*start, *end))
+        .collect();
+    assert_eq!(err.byte_spans().unwrap(), expected.as_slice());
+}
+
+fn assert_anchor_spans(err: &ValidateError, expected: &[(usize, usize)]) {
+    let expected: Vec<_> = expected
+        .iter()
+        .map(|(start, end)| ByteSpan::new(*start, *end))
+        .collect();
+    assert_eq!(err.anchor_spans().unwrap(), expected.as_slice());
+}
+
 #[test]
 fn validate_cbor_null() {
     let cddl_input = r#"thing = nil"#;
     validate_cbor_bytes("thing", cddl_input, cbor::NULL).unwrap();
     validate_cbor_bytes("thing", cddl_input, cbor::INT_0).unwrap_err();
     let err = validate_cbor_bytes("thing", cddl_input, cbor::BOOL_FALSE).unwrap_err();
-    assert_eq!(err.to_string(), "Mismatch(expected nil)");
+    assert_eq!(err.to_string(), "Mismatch(expected nil at bytes 0..1)");
 }
 
 #[test]
@@ -68,7 +84,7 @@ fn validate_cbor_bool() {
     validate_cbor_bytes("thing", cddl_input, cbor::BOOL_TRUE).unwrap();
     validate_cbor_bytes("thing", cddl_input, cbor::BOOL_FALSE).unwrap_err();
     let err = validate_cbor_bytes("thing", cddl_input, cbor::NULL).unwrap_err();
-    assert_eq!(err.to_string(), "Mismatch(expected true)");
+    assert_eq!(err.to_string(), "Mismatch(expected true at bytes 0..1)");
 }
 
 #[test]
@@ -77,7 +93,7 @@ fn validate_cbor_float() {
     validate_cbor_bytes("thing", cddl_input, cbor::FLOAT_0_0).unwrap();
     let err = validate_cbor_bytes("thing", cddl_input, cbor::FLOAT_1_0).unwrap_err();
     // FIXME: It's annoying that the rust float syntax can omit the decimal point.
-    assert_eq!(err.to_string(), "Mismatch(expected 0)");
+    assert_eq!(err.to_string(), "Mismatch(expected 0 at bytes 0..3)");
 
     let cddl_input = r#"thing = float"#;
     validate_cbor_bytes("thing", cddl_input, cbor::FLOAT_1_0).unwrap();
@@ -114,21 +130,30 @@ fn validate_cbor_choice() {
     validate_cbor_bytes("thing", cddl_input, cbor::FLOAT_1_0).unwrap();
     validate_cbor_bytes("thing", cddl_input, cbor::TEXT_IETF).unwrap();
     let err = validate_cbor_bytes("thing", cddl_input, cbor::BOOL_TRUE).unwrap_err();
-    assert_eq!(err.to_string(), "Mismatch(expected choice of 2)");
+    assert_eq!(
+        err.to_string(),
+        "Mismatch(expected choice of 2 at bytes 0..1)"
+    );
 
     let cddl_input = r#"thing = (foo / bar) foo = (int / float) bar = tstr"#;
     validate_cbor_bytes("thing", cddl_input, cbor::INT_23).unwrap();
     validate_cbor_bytes("thing", cddl_input, cbor::FLOAT_1_0).unwrap();
     validate_cbor_bytes("thing", cddl_input, cbor::TEXT_IETF).unwrap();
     let err = validate_cbor_bytes("thing", cddl_input, cbor::BOOL_TRUE).unwrap_err();
-    assert_eq!(err.to_string(), "Mismatch(expected choice of 2)");
+    assert_eq!(
+        err.to_string(),
+        "Mismatch(expected choice of 2 at bytes 0..1)"
+    );
 
     let cddl_input = r#"thing = (int / float // tstr / bstr)"#;
     validate_cbor_bytes("thing", cddl_input, cbor::INT_23).unwrap();
     validate_cbor_bytes("thing", cddl_input, cbor::FLOAT_1_0).unwrap();
     validate_cbor_bytes("thing", cddl_input, cbor::TEXT_IETF).unwrap();
     let err = validate_cbor_bytes("thing", cddl_input, cbor::BOOL_TRUE).unwrap_err();
-    assert_eq!(err.to_string(), "Mismatch(expected choice of 2)");
+    assert_eq!(
+        err.to_string(),
+        "Mismatch(expected choice of 2 at bytes 0..1)"
+    );
 }
 
 #[test]
@@ -158,10 +183,10 @@ fn validate_cbor_ranges() {
     let cddl_input = r#"thing = 1..5"#;
     validate_cbor_bytes("thing", cddl_input, cbor::INT_1).unwrap();
     let err = validate_cbor_bytes("thing", cddl_input, cbor::INT_24).unwrap_err();
-    assert_eq!(err.to_string(), "Mismatch(expected 1..5)");
+    assert_eq!(err.to_string(), "Mismatch(expected 1..5 at bytes 0..2)");
 
     let err = validate_cbor_bytes("thing", cddl_input, cbor::FLOAT_1_0).unwrap_err();
-    assert_eq!(err.to_string(), "Mismatch(expected 1..5)");
+    assert_eq!(err.to_string(), "Mismatch(expected 1..5 at bytes 0..3)");
 
     let cddl_input = r#"thing = 1..24"#;
     validate_cbor_bytes("thing", cddl_input, cbor::INT_24).unwrap();
@@ -185,7 +210,7 @@ fn validate_cbor_ranges() {
     validate_cbor_bytes("thing", cddl_input, cbor::FLOAT_1_0).unwrap();
     validate_cbor_bytes("thing", cddl_input, cbor::FLOAT_0_0).unwrap_err();
     let err = validate_cbor_bytes("thing", cddl_input, cbor::INT_1).unwrap_err();
-    assert_eq!(err.to_string(), "Mismatch(expected 0.9..1.2)");
+    assert_eq!(err.to_string(), "Mismatch(expected 0.9..1.2 at bytes 0..1)");
 
     let cddl_input = r#"thing = 1..uint"#;
     let err = validate_cbor_bytes("thing", cddl_input, cbor::INT_1).unwrap_err();
@@ -204,7 +229,7 @@ fn validate_cbor_textstring() {
         validate_cbor_bytes("thing", cddl_input, cbor::TEXT_IETF).unwrap();
         validate_cbor_bytes("thing", cddl_input, cbor::TEXT_CJK).unwrap();
         let err = validate_cbor_bytes("thing", cddl_input, cbor::BYTES_EMPTY).unwrap_err();
-        assert_eq!(err.to_string(), "Mismatch(expected tstr)");
+        assert_eq!(err.to_string(), "Mismatch(expected tstr at bytes 0..1)");
     }
 }
 
@@ -216,7 +241,7 @@ fn validate_cbor_bytestring() {
         validate_cbor_bytes("thing", cddl_input, cbor::BYTES_1234).unwrap();
         validate_cbor_bytes("thing", cddl_input, cbor::TEXT_EMPTY).unwrap_err();
         let err = validate_cbor_bytes("thing", cddl_input, cbor::ARRAY_123).unwrap_err();
-        assert_eq!(err.to_string(), "Mismatch(expected bstr)");
+        assert_eq!(err.to_string(), "Mismatch(expected bstr at bytes 0..4)");
     }
 
     let cddl_input = r#"thing = h'01020304'"#;
@@ -229,12 +254,18 @@ fn validate_cbor_array() {
     validate_cbor_bytes("thing", cddl_input, cbor::ARRAY_EMPTY).unwrap();
     validate_cbor_bytes("thing", cddl_input, cbor::NULL).unwrap_err();
     let err = validate_cbor_bytes("thing", cddl_input, cbor::ARRAY_123).unwrap_err();
-    assert_eq!(err.to_string(), "Mismatch(expected shorter array)");
+    assert_eq!(
+        err.to_string(),
+        "Mismatch(expected shorter array at $[0] bytes 1..2)"
+    );
 
     let cddl_input = r#"thing = [1, 2, 3]"#;
     validate_cbor_bytes("thing", cddl_input, cbor::ARRAY_123).unwrap();
     let err = validate_cbor_bytes("thing", cddl_input, cbor::ARRAY_EMPTY).unwrap_err();
-    assert_eq!(err.to_string(), "Mismatch(expected array element 1)");
+    assert_eq!(
+        err.to_string(),
+        "Mismatch(expected array element 1 at $[0] near bytes 0..1)"
+    );
 }
 
 // These data structures exist so that we can serialize some more complex
@@ -271,7 +302,7 @@ fn validate_cbor_homogenous_array() {
     let err = validate_cbor_bytes("thing", cddl_input, cbor::ARRAY_EMPTY).unwrap_err();
     assert_eq!(
         err.to_string(),
-        "Mismatch(expected more array element [+ Int])"
+        "Mismatch(expected more array element [+ Int] at bytes 0..1)"
     );
 
     let cddl_input = r#"thing = [? int]"#; // zero or one
@@ -279,13 +310,19 @@ fn validate_cbor_homogenous_array() {
     let cbor_bytes = cbor_to_vec(&[42]).unwrap();
     validate_cbor_bytes("thing", cddl_input, &cbor_bytes).unwrap();
     let err = validate_cbor_bytes("thing", cddl_input, cbor::ARRAY_123).unwrap_err();
-    assert_eq!(err.to_string(), "Mismatch(expected shorter array)");
+    assert_eq!(
+        err.to_string(),
+        "Mismatch(expected shorter array at $[1] bytes 2..3)"
+    );
 
     let cddl_input = r#"thing = [* tstr]"#;
     let err = validate_cbor_bytes("thing", cddl_input, cbor::ARRAY_123).unwrap_err();
     // FIXME: this error message is confusing.
     // Having consumed 0 tstr, we find that the array still has values.
-    assert_eq!(err.to_string(), "Mismatch(expected shorter array)");
+    assert_eq!(
+        err.to_string(),
+        "Mismatch(expected shorter array at $[0] bytes 1..2)"
+    );
 
     // Alias type.
     let cddl_input = r#"thing = [* zipcode]  zipcode = int"#;
@@ -375,7 +412,10 @@ fn validate_cbor_array_unwrap() {
     // Fail if we don't find enough matching items while unwrapping.
     let cddl_input = r#"footer = [a: int, b: int] thing = [c: int, d: int, ~footer]"#;
     let err = validate_cbor_bytes("thing", cddl_input, cbor::ARRAY_123).unwrap_err();
-    assert_eq!(err.to_string(), "Mismatch(expected array element Int)");
+    assert_eq!(
+        err.to_string(),
+        "Mismatch(expected array element Int at $[3] near bytes 0..4)"
+    );
 
     // Fail if the unwrapped name doesn't resolve.
     let cddl_input = r#"thing = [c: int ~footer]"#;
@@ -385,7 +425,10 @@ fn validate_cbor_array_unwrap() {
     // Unwrapping a map into an array isn't allowed.
     let cddl_input = r#"header = {a: int, b: int} thing = [~header c: int]"#;
     let err = validate_cbor_bytes("thing", cddl_input, cbor::ARRAY_123).unwrap_err();
-    assert_eq!(err.to_string(), "Mismatch(expected unwrap array)");
+    assert_eq!(
+        err.to_string(),
+        "Mismatch(expected unwrap array at bytes 0..4)"
+    );
 }
 
 #[test]
@@ -447,7 +490,10 @@ fn validate_cbor_map_unwrap() {
     // Unwrapping an array into a map isn't allowed.
     let cddl_input = r#"thing = {name: tstr, ~agroup} agroup = [age: int]"#;
     let err = validate_cbor_bytes("thing", cddl_input, &cbor_bytes).unwrap_err();
-    assert_eq!(err.to_string(), "Mismatch(expected unwrap map)");
+    assert_eq!(
+        err.to_string(),
+        "Mismatch(expected unwrap map at bytes 0..16)"
+    );
 }
 
 #[test]
@@ -475,11 +521,17 @@ fn validate_cbor_map_group() {
 
     let cddl_input = r#"thing = {name: tstr, agroup} agroup = (wrong: int)"#;
     let err = validate_cbor_bytes("thing", cddl_input, &cbor_bytes).unwrap_err();
-    assert_eq!(err.to_string(), r#"Mismatch(expected map{"wrong"})"#);
+    assert_eq!(
+        err.to_string(),
+        r#"Mismatch(expected map{"wrong"} at $.wrong near bytes 0..16)"#
+    );
 
     let cddl_input = r#"thing = {name: tstr, agroup} agroup = (age: bool)"#;
     let err = validate_cbor_bytes("thing", cddl_input, &cbor_bytes).unwrap_err();
-    assert_eq!(err.to_string(), "Mismatch(expected bool)");
+    assert_eq!(
+        err.to_string(),
+        "Mismatch(expected bool at $.age bytes 14..16)"
+    );
 
     // This is constructed to require backtracking by the validator:
     // `foo` will consume `age` before failing; we need to rewind to
@@ -522,16 +574,22 @@ fn validate_cbor_map() {
     let err = validate_cbor_bytes("thing", cddl_input, &cbor_bytes).unwrap_err();
     assert_eq!(
         err.to_string(),
-        r#"Mismatch(expected map{+ "minor": Bool}])"#
+        r#"Mismatch(expected map{+ "minor": Bool}] at $.minor near bytes 0..16)"#
     );
 
     let cddl_input = r#"thing = {name: tstr, age: tstr}"#;
     let err = validate_cbor_bytes("thing", cddl_input, &cbor_bytes).unwrap_err();
-    assert_eq!(err.to_string(), "Mismatch(expected tstr)");
+    assert_eq!(
+        err.to_string(),
+        "Mismatch(expected tstr at $.age bytes 14..16)"
+    );
 
     let cddl_input = r#"thing = {name: tstr}"#;
     let err = validate_cbor_bytes("thing", cddl_input, &cbor_bytes).unwrap_err();
-    assert_eq!(err.to_string(), "Mismatch(expected shorter map)");
+    assert_eq!(
+        err.to_string(),
+        "Mismatch(expected shorter map at $.age bytes 10..16)"
+    );
 
     // "* keytype => valuetype" is the expected syntax for collecting
     // any remaining key/value pairs of the expected type.
@@ -548,11 +606,17 @@ fn validate_cbor_map() {
     // collected because the key type doesn't match.
     let cddl_input = r#"thing = {* int => any}"#;
     let err = validate_cbor_bytes("thing", cddl_input, &cbor_bytes).unwrap_err();
-    assert_eq!(err.to_string(), "Mismatch(expected shorter map)");
+    assert_eq!(
+        err.to_string(),
+        "Mismatch(expected shorter map at $.age bytes 10..16)"
+    );
 
     let cddl_input = r#"thing = {name: tstr, age: int, minor: bool}"#;
     let err = validate_cbor_bytes("thing", cddl_input, &cbor_bytes).unwrap_err();
-    assert_eq!(err.to_string(), r#"Mismatch(expected map{"minor"})"#);
+    assert_eq!(
+        err.to_string(),
+        r#"Mismatch(expected map{"minor"} at $.minor near bytes 0..16)"#
+    );
 
     let cddl_input = r#"thing = {x: int, y: int, z: int}"#;
     validate_cbor_bytes("thing", cddl_input, cbor::ARRAY_123).unwrap_err();
@@ -1087,6 +1151,55 @@ fn cbor_control_cbor() {
     validate_cbor_bytes("thing", cddl_input, cbor::CBOR_INT_23).unwrap();
 }
 
+#[test]
+fn cbor_control_cbor_reports_nested_child_span() {
+    use ciborium::value::Value;
+
+    let cddl_input = r#"root = { payload: bytes .cbor { age: int } }"#;
+    let nested = cbor_to_vec(&Value::Map(vec![(
+        Value::Text("age".into()),
+        Value::Text("old".into()),
+    )]))
+    .unwrap();
+    let cbor_bytes = cbor_to_vec(&Value::Map(vec![(
+        Value::Text("payload".into()),
+        Value::Bytes(nested),
+    )]))
+    .unwrap();
+
+    let err = validate_cbor_bytes("root", cddl_input, &cbor_bytes).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Mismatch(expected int at $.payload.age bytes 15..19)"
+    );
+    assert_eq!(err.path().as_deref(), Some("$.payload.age"));
+    assert_byte_spans(&err, &[(15, 19)]);
+}
+
+#[test]
+fn cbor_control_cbor_reports_nested_root_span() {
+    use ciborium::value::Value;
+
+    let cddl_input = r#"thing = bytes .cbor uint"#;
+    let nested = cbor_to_vec(&Value::Text("old".into())).unwrap();
+    let cbor_bytes = cbor_to_vec(&Value::Bytes(nested)).unwrap();
+
+    let err = validate_cbor_bytes("thing", cddl_input, &cbor_bytes).unwrap_err();
+    assert_eq!(err.to_string(), "Mismatch(expected uint at bytes 1..5)");
+    assert_eq!(err.path(), None);
+    assert_byte_spans(&err, &[(1, 5)]);
+}
+
+#[test]
+fn cbor_parse_error_reports_byte_offset() {
+    let cddl_input = r#"thing = [int, int]"#;
+    let err = validate_cbor_bytes("thing", cddl_input, b"\x82\x01").unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "ValueError(unexpected end of CBOR input at byte 2)"
+    );
+}
+
 #[track_caller]
 fn validate_cbor_tstr(name: &str, cddl: &str, input: &str) -> ValidateResult {
     let cbor_bytes = cbor_to_vec(&input).unwrap();
@@ -1131,4 +1244,90 @@ fn cbor_control_regexp() {
     // This is an example from RFC8610 2.2.2
     let cddl_input = r#" nai = tstr .regexp "[A-Za-z0-9]+@[A-Za-z0-9]+(\\.[A-Za-z0-9]+)+" "#;
     validate_cbor_tstr("nai", cddl_input, "N1@CH57HF.4Znqe0.dYJRN.igjf").unwrap();
+}
+
+#[test]
+fn cbor_mismatch_reports_nested_map_path() {
+    #[derive(Serialize)]
+    struct Person<'a> {
+        name: &'a str,
+        age: &'a str,
+    }
+
+    #[derive(Serialize)]
+    struct Root<'a> {
+        person: Person<'a>,
+    }
+
+    let cddl_input = r#"root = { person: { name: tstr, age: int } }"#;
+    let cbor_bytes = cbor_to_vec(&Root {
+        person: Person {
+            name: "Bob",
+            age: "old",
+        },
+    })
+    .unwrap();
+
+    let err = validate_cbor_bytes("root", cddl_input, &cbor_bytes).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Mismatch(expected int at $.person.age bytes 22..26)"
+    );
+    assert_eq!(err.path().as_deref(), Some("$.person.age"));
+    assert_byte_spans(&err, &[(22, 26)]);
+}
+
+#[test]
+fn cbor_mismatch_reports_missing_key_path() {
+    #[derive(Serialize)]
+    struct Person<'a> {
+        name: &'a str,
+    }
+
+    #[derive(Serialize)]
+    struct Root<'a> {
+        person: Person<'a>,
+    }
+
+    let cddl_input = r#"root = { person: { name: tstr, age: int } }"#;
+    let cbor_bytes = cbor_to_vec(&Root {
+        person: Person { name: "Bob" },
+    })
+    .unwrap();
+
+    let err = validate_cbor_bytes("root", cddl_input, &cbor_bytes).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        r#"Mismatch(expected map{"age"} at $.person.age near bytes 8..18)"#
+    );
+    assert_eq!(err.path().as_deref(), Some("$.person.age"));
+    assert_anchor_spans(&err, &[(8, 18)]);
+}
+
+#[test]
+fn cbor_mismatch_reports_array_element_path() {
+    use ciborium::value::Value;
+
+    let cddl_input = r#"root = { people: [* { age: int, name: tstr }] }"#;
+    let cbor_bytes = cbor_to_vec(&Value::Map(vec![(
+        Value::Text("people".into()),
+        Value::Array(vec![
+            Value::Map(vec![
+                (Value::Text("age".into()), Value::Integer(10.into())),
+                (Value::Text("name".into()), Value::Text("Bob".into())),
+            ]),
+            Value::Map(vec![
+                (Value::Text("age".into()), Value::Text("eleven".into())),
+                (Value::Text("name".into()), Value::Text("Alice".into())),
+            ]),
+        ]),
+    )]))
+    .unwrap();
+    let err = validate_cbor_bytes("root", cddl_input, &cbor_bytes).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Mismatch(expected shorter array at $.people[1] bytes 24..47)"
+    );
+    assert_eq!(err.path().as_deref(), Some("$.people[1]"));
+    assert_byte_spans(&err, &[(24, 47)]);
 }

@@ -61,6 +61,7 @@ use std::convert::TryFrom;
 
 use ciborium::Value as CBOR_Value;
 
+use crate::cbor_index::parse_cbor_indexed;
 use crate::context::{BasicContext, LookupContext};
 use crate::flatten::flatten_from_str;
 use crate::ivt::RuleDef;
@@ -142,11 +143,9 @@ pub fn validate_cbor_bytes(name: &str, cddl: &str, cbor: &[u8]) -> ValidateResul
         .get(name)
         .ok_or_else(|| ValidateError::MissingRule(name.into()))?;
 
-    // Deserialize the CBOR bytes
-    let cbor_value: CBOR_Value =
-        ciborium::from_reader(cbor).map_err(|e| ValidateError::ValueError(format!("{}", e)))?;
-
-    // Convert the CBOR tree into a Value tree for validation
-    let value = Value::try_from(cbor_value)?;
-    do_validate(&value, rule_def, &ctx)
+    let indexed = parse_cbor_indexed(cbor)?;
+    match do_validate(&indexed.value, rule_def, &ctx) {
+        Ok(()) => Ok(()),
+        Err(error) => Err(indexed.index.enrich_error(error)),
+    }
 }

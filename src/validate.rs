@@ -9,7 +9,8 @@ use std::mem::discriminant;
 use crate::context::LookupContext;
 use crate::ivt::*;
 use crate::normalize::normalize_size_range;
-use crate::util::{mismatch, ValidateError, ValidateResult};
+use crate::path::LocationPath;
+use crate::util::{mismatch, mismatch_at, ValidateError, ValidateResult};
 use crate::value::Value;
 
 // A map from generic parameter name to the type being used here.
@@ -27,12 +28,15 @@ struct Context<'a> {
     lookup: &'a dyn LookupContext,
     generic_map: GenericMap<'a>,
     depth: u32,
+    path: LocationPath,
+    embedded_cbor: u32,
 }
 
 impl std::fmt::Debug for Context<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Context")
             .field("generic_map", &self.generic_map)
+            .field("path", &self.path)
             .finish()
     }
 }
@@ -101,6 +105,8 @@ impl<'a> Context<'a> {
             lookup: self.lookup,
             generic_map: GenericMap::default(),
             depth: self.inc_depth()?,
+            path: self.path.clone(),
+            embedded_cbor: self.embedded_cbor,
         })
     }
 
@@ -133,7 +139,69 @@ impl<'a> Context<'a> {
             lookup: self.lookup,
             generic_map,
             depth: self.inc_depth()?,
+            path: self.path.clone(),
+            embedded_cbor: self.embedded_cbor,
         })
+    }
+
+    fn at_array_index(&self, index: usize) -> Context<'a> {
+        Context {
+            lookup: self.lookup,
+            generic_map: self.generic_map.clone(),
+            depth: self.depth,
+            path: self.path.with_array_index(index),
+            embedded_cbor: self.embedded_cbor,
+        }
+    }
+
+    fn at_map_key(&self, key: &Value) -> Context<'a> {
+        Context {
+            lookup: self.lookup,
+            generic_map: self.generic_map.clone(),
+            depth: self.depth,
+            path: self.path.with_map_key(key),
+            embedded_cbor: self.embedded_cbor,
+        }
+    }
+
+    fn mismatch<E: Into<String>>(&self, expected: E) -> ValidateError {
+        let error = if self.path.is_empty() {
+            mismatch(expected)
+        } else {
+            mismatch_at(expected, self.path.clone())
+        };
+        if self.embedded_cbor > 0 {
+            error.mark_embedded_cbor(self.embedded_cbor)
+        } else {
+            error
+        }
+    }
+
+    fn path(&self) -> Option<LocationPath> {
+        (!self.path.is_empty()).then(|| self.path.clone())
+    }
+
+    fn in_embedded_cbor(&self) -> Context<'a> {
+        Context {
+            lookup: self.lookup,
+            generic_map: self.generic_map.clone(),
+            depth: self.depth,
+            path: self.path.clone(),
+            embedded_cbor: self.embedded_cbor + 1,
+        }
+    }
+}
+
+fn expected_map_key<'a>(ctx: &'a Context<'a>, node: &'a Node) -> Option<Value> {
+    match node {
+        Node::Literal(literal) => Some(Value::from(literal)),
+        Node::KeyValue(kv) => expected_map_key(ctx, &kv.key),
+        Node::Occur(occur) => expected_map_key(ctx, &occur.node),
+        Node::Rule(rule) => {
+            let answer = ctx.lookup_rule(rule).ok()?;
+            expected_map_key(&answer.ctx, answer.node)
+        }
+        _ => None,
     }
 }
 
@@ -153,6 +221,8 @@ pub(crate) fn do_validate(
         lookup: ctx,
         generic_map: GenericMap::default(),
         depth: 0,
+        path: LocationPath::default(),
+        embedded_cbor: 0,
     };
     let node = &rule_def.node;
     validate(value, node, &ctx)
@@ -240,7 +310,14 @@ struct WorkingArray {
     // The elements in the Value Array
     array: VecDeque<Value>,
     // A stack of lists; each list contains maybe-discarded elements.
-    snaps: VecDeque<VecDeque<Value>>,
+    snaps: VecDeque<ArraySnapshot>,
+    offset: usize,
+}
+
+#[derive(Debug)]
+struct ArraySnapshot {
+    offset: usize,
+    values: VecDeque<Value>,
 }
 
 impl WorkingArray {
@@ -250,6 +327,7 @@ impl WorkingArray {
         WorkingArray {
             array: deque,
             snaps: VecDeque::new(),
+            offset: 0,
         }
     }
 
@@ -263,8 +341,10 @@ impl WorkingArray {
     // If one array is nested inside another, the inner array will get its
     // own WorkingArray so snapshots aren't necessary in that case.
     fn snapshot(&mut self) {
-        let new_snap: VecDeque<Value> = VecDeque::new();
-        self.snaps.push_back(new_snap);
+        self.snaps.push_back(ArraySnapshot {
+            offset: self.offset,
+            values: VecDeque::new(),
+        });
     }
 
     // Restore the array to the point when we last called snapshot()
@@ -272,9 +352,10 @@ impl WorkingArray {
         // If validate code is implemented correctly, then unwrap() should
         // never panic.
         let mut top_snap = self.snaps.pop_back().unwrap();
+        self.offset = top_snap.offset;
         // drain the elements in LIFO order, and push them back into
         // the working array.
-        for element in top_snap.drain(..).rev() {
+        for element in top_snap.values.drain(..).rev() {
             self.array.push_front(element);
         }
     }
@@ -304,8 +385,13 @@ impl WorkingArray {
         // If there is a current snapshot, preserve this element
         // for later rewind.
         if let Some(snap) = self.snaps.back_mut() {
-            snap.push_back(element);
+            snap.values.push_back(element);
         }
+        self.offset += 1;
+    }
+
+    fn current_index(&self) -> usize {
+        self.offset
     }
 }
 
@@ -317,8 +403,8 @@ impl WorkingArray {
 )]
 fn validate(value: &Value, node: &Node, ctx: &Context) -> ValidateResult {
     match node {
-        Node::Literal(l) => validate_literal(l, value),
-        Node::PreludeType(p) => validate_prelude_type(*p, value),
+        Node::Literal(l) => validate_literal(l, value, ctx),
+        Node::PreludeType(p) => validate_prelude_type(*p, value, ctx),
         Node::Choice(c) => validate_choice(c, value, ctx),
         Node::Map(m) => validate_map(m, value, ctx),
         Node::Array(a) => validate_array(a, value, ctx),
@@ -343,7 +429,7 @@ fn validate_map_key<'a>(
     ctx: &Context,
 ) -> TempResult<(Value, &'a Value)> {
     match node {
-        Node::Literal(l) => map_search_literal(l, value_map),
+        Node::Literal(l) => map_search_literal(l, value_map, ctx),
         _ => map_search(node, value_map, ctx),
     }
 }
@@ -367,7 +453,7 @@ fn validate_choice(choice: &Choice, value: &Value, ctx: &Context) -> ValidateRes
         }
     }
     let expected = format!("choice of {}", choice.options.len());
-    Err(mismatch(expected))
+    Err(ctx.mismatch(expected))
 }
 
 /// Validate a `Rule` reference
@@ -391,24 +477,27 @@ impl From<&Literal> for Value {
     }
 }
 
-fn validate_literal(literal: &Literal, value: &Value) -> ValidateResult {
+fn validate_literal(literal: &Literal, value: &Value, ctx: &Context) -> ValidateResult {
     if *value == Value::from(literal) {
         return Ok(());
     }
-    Err(mismatch(format!("{}", literal)))
+    Err(ctx.mismatch(format!("{}", literal)))
 }
 
 // Find a specific key in the map and return that key plus a reference to its value.
 fn map_search_literal<'a>(
     literal: &Literal,
     working_map: &'a mut WorkingMap,
+    ctx: &Context,
 ) -> TempResult<(Value, &'a Value)> {
     let search_key = Value::from(literal);
     match working_map.peek_at(&search_key) {
         Some(val) => Ok((search_key, val)),
         None => {
             // We didn't find the key; return an error
-            Err(mismatch(format!("map{{{}}}", literal)))
+            Err(ctx
+                .at_map_key(&search_key)
+                .mismatch(format!("map{{{}}}", literal)))
         }
     }
 }
@@ -428,29 +517,33 @@ fn map_search<'a>(
         }
     }
     // We searched all the keys without finding a match.  Validation fails.
-    Err(mismatch(format!("map{{{}}}", node)))
+    if let Some(key) = expected_map_key(ctx, node) {
+        Err(ctx.at_map_key(&key).mismatch(format!("map{{{}}}", node)))
+    } else {
+        Err(ctx.mismatch(format!("map{{{}}}", node)))
+    }
 }
 
 // Note `ty` is passed by value because clippy says it's only 1 byte.
-fn validate_prelude_type(ty: PreludeType, value: &Value) -> ValidateResult {
+fn validate_prelude_type(ty: PreludeType, value: &Value, ctx: &Context) -> ValidateResult {
     match (ty, value) {
         (PreludeType::Any, _) => Ok(()),
         (PreludeType::Nil, Value::Null) => Ok(()),
-        (PreludeType::Nil, _) => Err(mismatch("nil")),
+        (PreludeType::Nil, _) => Err(ctx.mismatch("nil")),
         (PreludeType::Bool, Value::Bool(_)) => Ok(()),
-        (PreludeType::Bool, _) => Err(mismatch("bool")),
+        (PreludeType::Bool, _) => Err(ctx.mismatch("bool")),
         (PreludeType::Int, Value::Integer(_)) => Ok(()),
-        (PreludeType::Int, _) => Err(mismatch("int")),
+        (PreludeType::Int, _) => Err(ctx.mismatch("int")),
         (PreludeType::Uint, Value::Integer(x)) if *x >= 0 => Ok(()),
-        (PreludeType::Uint, _) => Err(mismatch("uint")),
+        (PreludeType::Uint, _) => Err(ctx.mismatch("uint")),
         (PreludeType::Nint, Value::Integer(x)) if *x < 0 => Ok(()),
-        (PreludeType::Nint, _) => Err(mismatch("nint")),
+        (PreludeType::Nint, _) => Err(ctx.mismatch("nint")),
         (PreludeType::Float, Value::Float(_)) => Ok(()),
-        (PreludeType::Float, _) => Err(mismatch("float")),
+        (PreludeType::Float, _) => Err(ctx.mismatch("float")),
         (PreludeType::Tstr, Value::Text(_)) => Ok(()),
-        (PreludeType::Tstr, _) => Err(mismatch("tstr")),
+        (PreludeType::Tstr, _) => Err(ctx.mismatch("tstr")),
         (PreludeType::Bstr, Value::Bytes(_)) => Ok(()),
-        (PreludeType::Bstr, _) => Err(mismatch("bstr")),
+        (PreludeType::Bstr, _) => Err(ctx.mismatch("bstr")),
     }
 }
 
@@ -458,7 +551,7 @@ fn validate_prelude_type(ty: PreludeType, value: &Value) -> ValidateResult {
 fn validate_array(ar: &Array, value: &Value, ctx: &Context) -> ValidateResult {
     match value {
         Value::Array(a) => validate_array_part2(ar, a, ctx),
-        _ => Err(mismatch("array")),
+        _ => Err(ctx.mismatch("array")),
     }
 }
 
@@ -491,7 +584,9 @@ fn validate_array_part2(ar: &Array, value_array: &[Value], ctx: &Context) -> Val
         // If the working map isn't empty, that means we had some extra values
         // that didn't match anything.
         // FIXME: Should this be a unique error type?
-        Err(mismatch("shorter array"))
+        Err(ctx
+            .at_array_index(working_array.current_index())
+            .mismatch("shorter array"))
     }
 }
 
@@ -548,7 +643,7 @@ fn validate_array_member(
             }
             // None of the choices worked.
             let expected = format!("choice of {}", c.options.len());
-            Err(mismatch(expected))
+            Err(ctx.mismatch(expected))
         }
         Node::Group(g) => {
             // As we call validate_array_member, we don't know how many items
@@ -597,7 +692,7 @@ fn validate_array_unwrap(
             // All array members validated Ok.
             Ok(())
         }
-        _ => Err(mismatch("unwrap array")),
+        _ => Err(ctx.mismatch("unwrap array")),
     }
 }
 
@@ -632,7 +727,7 @@ fn validate_array_occur(
         }
     }
     if count < lower_limit {
-        return Err(mismatch(format!("more array element [{}]", occur)));
+        return Err(ctx.mismatch(format!("more array element [{}]", occur)));
     }
     Ok(())
 }
@@ -643,21 +738,25 @@ fn validate_array_value(
     working_array: &mut WorkingArray,
     ctx: &Context,
 ) -> ValidateResult {
+    let current_index = working_array.current_index();
     match working_array.peek_front() {
         Some(val) => {
-            validate(val, node, ctx)?;
+            let value_ctx = ctx.at_array_index(current_index);
+            validate(val, node, &value_ctx)?;
             // We had a successful match; remove the matched value.
             working_array.pop_front();
             Ok(())
         }
-        None => Err(mismatch(format!("array element {}", node))),
+        None => Err(ctx
+            .at_array_index(current_index)
+            .mismatch(format!("array element {}", node))),
     }
 }
 
 fn validate_map(m: &Map, value: &Value, ctx: &Context) -> ValidateResult {
     match value {
         Value::Map(vm) => validate_map_part2(m, vm, ctx),
-        _ => Err(mismatch("map")),
+        _ => Err(ctx.mismatch("map")),
     }
 }
 
@@ -691,7 +790,8 @@ fn validate_map_part2(m: &Map, value_map: &ValueMap, ctx: &Context) -> ValidateR
     } else {
         // If the working map isn't empty, that means we had some extra values
         // that didn't match anything.
-        Err(mismatch("shorter map"))
+        let extra_key = working_map.map.keys().next().unwrap();
+        Err(ctx.at_map_key(extra_key).mismatch("shorter map"))
     }
 }
 
@@ -787,7 +887,7 @@ fn validate_map_choice(
     }
     // None of the choices worked.
     let expected = format!("choice of {}", options.len());
-    Err(mismatch(expected))
+    Err(ctx.mismatch(expected))
 }
 
 // TODO: this duplicates a lot of code from validate_choiceify_members. Merge them?
@@ -839,7 +939,7 @@ fn validate_map_choiceify_members(
         }
     }
     let expected = format!("choiceified group of {}", choices.len());
-    Err(mismatch(expected))
+    Err(ctx.mismatch(expected))
 }
 
 /// Validate a "choice-ified group" (the CDDL "&" operator)
@@ -872,7 +972,7 @@ fn validate_map_unwrap(node: &Node, working_map: &mut WorkingMap, ctx: &Context)
             // All array members validated Ok.
             Ok(())
         }
-        _ => Err(mismatch("unwrap map")),
+        _ => Err(ctx.mismatch("unwrap map")),
     }
 }
 
@@ -909,7 +1009,12 @@ fn validate_map_occur(
         // Read this format string as "{{" then "{}" then "}}"
         // The first and last print a single brace; the value is in the
         // middle, e.g "{foo}".
-        return Err(mismatch(format!("map{{{}}}]", occur)));
+        let expected = format!("map{{{}}}]", occur);
+        return if let Some(key) = expected_map_key(ctx, &occur.node) {
+            Err(ctx.at_map_key(&key).mismatch(expected))
+        } else {
+            Err(ctx.mismatch(expected))
+        };
     }
     Ok(())
 }
@@ -936,10 +1041,19 @@ fn validate_map_keyvalue(
     let cut = kv.cut;
 
     // If we fail to validate a key, exit now with an error.
-    let (working_key, working_val) = validate_map_key(working_map, key_node, ctx)?;
+    let (working_key, working_val) = validate_map_key(working_map, key_node, ctx).map_err(|e| {
+        match expected_map_key(ctx, key_node) {
+            Some(key) => match ctx.at_map_key(&key).path() {
+                Some(path) => e.with_location_if_missing(path),
+                None => e,
+            },
+            None => e,
+        }
+    })?;
 
     // Match the value that was returned.
-    match validate(working_val, val_node, ctx) {
+    let value_ctx = ctx.at_map_key(&working_key);
+    match validate(working_val, val_node, &value_ctx) {
         Ok(()) => {
             working_map.remove(&working_key);
             Ok(())
@@ -1005,20 +1119,20 @@ fn validate_range(range: &Range, value: &Value, ctx: &Context) -> ValidateResult
             if check_range(i1, i2, v, range.inclusive) {
                 Ok(())
             } else {
-                Err(mismatch(format!("{}", range)))
+                Err(ctx.mismatch(format!("{}", range)))
             }
         }
         (Literal::Float(f1), Literal::Float(f2), Value::Float(v)) => {
             if check_range(f1, f2, &v.0, range.inclusive) {
                 Ok(())
             } else {
-                Err(mismatch(format!("{}", range)))
+                Err(ctx.mismatch(format!("{}", range)))
             }
         }
         _ => {
             if discriminant(&start) == discriminant(&end) {
                 // The range types were the same, so this is just a mismatch.
-                Err(mismatch(format!("{}", range)))
+                Err(ctx.mismatch(format!("{}", range)))
             } else {
                 // The range types didn't agree; return an error that points the
                 // finger at the CDDL instead.
@@ -1051,7 +1165,7 @@ fn validate_control(ctl: &Control, value: &Value, ctx: &Context) -> ValidateResu
         Control::Le(ctl_le) => validate_control_le(ctl_le, value, ctx),
         Control::Gt(ctl_gt) => validate_control_gt(ctl_gt, value, ctx),
         Control::Ge(ctl_ge) => validate_control_ge(ctl_ge, value, ctx),
-        Control::Regexp(re) => validate_control_regexp(re, value),
+        Control::Regexp(re) => validate_control_regexp(re, value, ctx),
         Control::Cbor(ctl_cbor) => validate_control_cbor(ctl_cbor, value, ctx),
     }
 }
@@ -1075,9 +1189,10 @@ fn validate_control_cbor(ctl_cbor: &CtlOpCbor, value: &Value, ctx: &Context) -> 
 
             let nested_value = Value::try_from(cbor_value)?;
 
-            validate(&nested_value, ctl_cbor.node.as_ref(), ctx)
+            let nested_ctx = ctx.in_embedded_cbor();
+            validate(&nested_value, ctl_cbor.node.as_ref(), &nested_ctx)
         }
-        _ => Err::<(), ValidateError>(mismatch("Bytes")),
+        _ => Err::<(), ValidateError>(ctx.mismatch("Bytes")),
     }
 }
 
@@ -1088,9 +1203,9 @@ fn validate_control_size(ctl: &CtlOpSize, value: &Value, ctx: &Context) -> Valid
         // Ensure that the target node evaluates to some type that is
         // compatible with the .size operator, and then validate the size limit.
         match target_node {
-            Node::PreludeType(PreludeType::Uint) => validate_size_uint(&size, value),
-            Node::PreludeType(PreludeType::Tstr) => validate_size_tstr(&size, value),
-            Node::PreludeType(PreludeType::Bstr) => validate_size_bstr(&size, value),
+            Node::PreludeType(PreludeType::Uint) => validate_size_uint(&size, value, ctx),
+            Node::PreludeType(PreludeType::Tstr) => validate_size_tstr(&size, value, ctx),
+            Node::PreludeType(PreludeType::Bstr) => validate_size_bstr(&size, value, ctx),
             _ => {
                 let msg = format!("bad .size target type ({})", target_node);
 
@@ -1113,9 +1228,9 @@ fn validate_control_lt(ctl: &CtlOpLt, value: &Value, ctx: &Context) -> ValidateR
     chase_rules(&ctl.target, ctx, |target_node| {
         // Ensure the target type is compatible with `.lt`, then validate.
         match target_node {
-            Node::PreludeType(PreludeType::Uint) => validate_lt_uint(lt, value),
-            Node::PreludeType(PreludeType::Nint) => validate_lt_nint(lt, value),
-            Node::PreludeType(PreludeType::Int) => validate_lt_int(lt, value),
+            Node::PreludeType(PreludeType::Uint) => validate_lt_uint(lt, value, ctx),
+            Node::PreludeType(PreludeType::Nint) => validate_lt_nint(lt, value, ctx),
+            Node::PreludeType(PreludeType::Int) => validate_lt_int(lt, value, ctx),
             Node::PreludeType(PreludeType::Float) => Err(ValidateError::Structural(
                 ".lt for float is not supported yet".into(),
             )),
@@ -1140,9 +1255,9 @@ fn validate_control_le(ctl: &CtlOpLe, value: &Value, ctx: &Context) -> ValidateR
     chase_rules(&ctl.target, ctx, |target_node| {
         // Ensure the target type is compatible with `.le`, then validate.
         match target_node {
-            Node::PreludeType(PreludeType::Uint) => validate_le_uint(le, value),
-            Node::PreludeType(PreludeType::Nint) => validate_le_nint(le, value),
-            Node::PreludeType(PreludeType::Int) => validate_le_int(le, value),
+            Node::PreludeType(PreludeType::Uint) => validate_le_uint(le, value, ctx),
+            Node::PreludeType(PreludeType::Nint) => validate_le_nint(le, value, ctx),
+            Node::PreludeType(PreludeType::Int) => validate_le_int(le, value, ctx),
             Node::PreludeType(PreludeType::Float) => Err(ValidateError::Structural(
                 ".le for float is not supported yet".into(),
             )),
@@ -1167,9 +1282,9 @@ fn validate_control_gt(ctl: &CtlOpGt, value: &Value, ctx: &Context) -> ValidateR
     chase_rules(&ctl.target, ctx, |target_node| {
         // Ensure the target type is compatible with `.gt`, then validate.
         match target_node {
-            Node::PreludeType(PreludeType::Uint) => validate_gt_uint(gt, value),
-            Node::PreludeType(PreludeType::Nint) => validate_gt_nint(gt, value),
-            Node::PreludeType(PreludeType::Int) => validate_gt_int(gt, value),
+            Node::PreludeType(PreludeType::Uint) => validate_gt_uint(gt, value, ctx),
+            Node::PreludeType(PreludeType::Nint) => validate_gt_nint(gt, value, ctx),
+            Node::PreludeType(PreludeType::Int) => validate_gt_int(gt, value, ctx),
             Node::PreludeType(PreludeType::Float) => Err(ValidateError::Structural(
                 ".gt for float is not supported yet".into(),
             )),
@@ -1194,9 +1309,9 @@ fn validate_control_ge(ctl: &CtlOpGe, value: &Value, ctx: &Context) -> ValidateR
     chase_rules(&ctl.target, ctx, |target_node| {
         // Ensure the target type is compatible with `.ge`, then validate.
         match target_node {
-            Node::PreludeType(PreludeType::Uint) => validate_ge_uint(ge, value),
-            Node::PreludeType(PreludeType::Nint) => validate_ge_nint(ge, value),
-            Node::PreludeType(PreludeType::Int) => validate_ge_int(ge, value),
+            Node::PreludeType(PreludeType::Uint) => validate_ge_uint(ge, value, ctx),
+            Node::PreludeType(PreludeType::Nint) => validate_ge_nint(ge, value, ctx),
+            Node::PreludeType(PreludeType::Int) => validate_ge_int(ge, value, ctx),
             Node::PreludeType(PreludeType::Float) => Err(ValidateError::Structural(
                 ".ge for float is not supported yet".into(),
             )),
@@ -1212,20 +1327,20 @@ fn validate_control_ge(ctl: &CtlOpGe, value: &Value, ctx: &Context) -> ValidateR
 ///
 /// `regexp` applies a regular expression to a text string.
 ///
-fn validate_control_regexp(re: &CtlOpRegexp, value: &Value) -> ValidateResult {
+fn validate_control_regexp(re: &CtlOpRegexp, value: &Value, ctx: &Context) -> ValidateResult {
     match value {
         Value::Text(text) => {
             if re.re.is_match(text) {
                 Ok(())
             } else {
-                Err(mismatch("regex mismatch"))
+                Err(ctx.mismatch("regex mismatch"))
             }
         }
-        _ => Err(mismatch("tstr")),
+        _ => Err(ctx.mismatch("tstr")),
     }
 }
 
-fn validate_size_uint(size: &Range, value: &Value) -> ValidateResult {
+fn validate_size_uint(size: &Range, value: &Value, ctx: &Context) -> ValidateResult {
     let (start_i, end_i) = match (size.start.as_ref(), size.end.as_ref()) {
         (Node::Literal(Literal::Int(a)), Node::Literal(Literal::Int(b))) => (*a, *b),
         _ => {
@@ -1243,13 +1358,13 @@ fn validate_size_uint(size: &Range, value: &Value) -> ValidateResult {
         .map_err(|_| ValidateError::Structural(format!("bad .size limit {}", end_i)))?;
 
     if start_u > end_u || (start_u == end_u && !size.inclusive) {
-        return Err(mismatch("uint over .size limit"));
+        return Err(ctx.mismatch("uint over .size limit"));
     }
 
     match value {
         Value::Integer(x) => {
             if *x < 0 {
-                return Err(mismatch(".size on negative integer"));
+                return Err(ctx.mismatch(".size on negative integer"));
             }
 
             // Degenerate case (normalized literal `.size N` -> [N..N]):
@@ -1267,7 +1382,7 @@ fn validate_size_uint(size: &Range, value: &Value) -> ValidateResult {
                 return if *x < limit {
                     Ok(())
                 } else {
-                    Err(mismatch("uint over .size limit"))
+                    Err(ctx.mismatch("uint over .size limit"))
                 };
             }
 
@@ -1286,7 +1401,7 @@ fn validate_size_uint(size: &Range, value: &Value) -> ValidateResult {
 
             // Enforce lower bound (inclusive)
             if needed < start_u {
-                return Err(mismatch("uint under .size limit"));
+                return Err(ctx.mismatch("uint under .size limit"));
             }
 
             // Enforce upper bound (inclusive/exclusive)
@@ -1299,15 +1414,15 @@ fn validate_size_uint(size: &Range, value: &Value) -> ValidateResult {
             if ok_max {
                 Ok(())
             } else {
-                Err(mismatch("uint over .size limit"))
+                Err(ctx.mismatch("uint over .size limit"))
             }
         }
-        _ => Err(mismatch("uint")),
+        _ => Err(ctx.mismatch("uint")),
     }
 }
 
 // Check the size of a text string.
-fn validate_size_tstr(size: &Range, value: &Value) -> ValidateResult {
+fn validate_size_tstr(size: &Range, value: &Value, ctx: &Context) -> ValidateResult {
     let (start_i, end_i) = match (size.start.as_ref(), size.end.as_ref()) {
         (Node::Literal(Literal::Int(a)), Node::Literal(Literal::Int(b))) => (*a, *b),
         _ => {
@@ -1325,7 +1440,7 @@ fn validate_size_tstr(size: &Range, value: &Value) -> ValidateResult {
         .map_err(|_| ValidateError::Structural(format!("bad .size limit {}", end_i)))?;
 
     if min_u > max_u || (min_u == max_u && !size.inclusive) {
-        return Err(mismatch("tstr over .size limit"));
+        return Err(ctx.mismatch("tstr over .size limit"));
     }
 
     match value {
@@ -1333,7 +1448,7 @@ fn validate_size_tstr(size: &Range, value: &Value) -> ValidateResult {
             let len_u: u64 = s.len() as u64;
 
             if len_u < min_u {
-                return Err(mismatch("tstr under .size limit"));
+                return Err(ctx.mismatch("tstr under .size limit"));
             }
 
             let ok_max = if size.inclusive {
@@ -1342,17 +1457,17 @@ fn validate_size_tstr(size: &Range, value: &Value) -> ValidateResult {
                 len_u < max_u
             };
             if !ok_max {
-                return Err(mismatch("tstr over .size limit"));
+                return Err(ctx.mismatch("tstr over .size limit"));
             }
 
             Ok(())
         }
-        _ => Err(mismatch("tstr")),
+        _ => Err(ctx.mismatch("tstr")),
     }
 }
 
 // Check the size of a byte string.
-fn validate_size_bstr(size: &Range, value: &Value) -> ValidateResult {
+fn validate_size_bstr(size: &Range, value: &Value, ctx: &Context) -> ValidateResult {
     let (start_i, end_i) = match (size.start.as_ref(), size.end.as_ref()) {
         (Node::Literal(Literal::Int(a)), Node::Literal(Literal::Int(b))) => (*a, *b),
         _ => {
@@ -1370,7 +1485,7 @@ fn validate_size_bstr(size: &Range, value: &Value) -> ValidateResult {
         .map_err(|_| ValidateError::Structural(format!("bad .size limit {}", end_i)))?;
 
     if min_u > max_u || (min_u == max_u && !size.inclusive) {
-        return Err(mismatch("bstr over .size limit"));
+        return Err(ctx.mismatch("bstr over .size limit"));
     }
 
     match value {
@@ -1378,7 +1493,7 @@ fn validate_size_bstr(size: &Range, value: &Value) -> ValidateResult {
             let len_u: u64 = b.len().try_into().unwrap_or(u64::MAX);
 
             if len_u < min_u {
-                return Err(mismatch("bstr under .size limit"));
+                return Err(ctx.mismatch("bstr under .size limit"));
             }
 
             let ok_max = if size.inclusive {
@@ -1387,192 +1502,192 @@ fn validate_size_bstr(size: &Range, value: &Value) -> ValidateResult {
                 len_u < max_u
             };
             if !ok_max {
-                return Err(mismatch("bstr over .size limit"));
+                return Err(ctx.mismatch("bstr over .size limit"));
             }
 
             Ok(())
         }
-        _ => Err(mismatch("bstr")),
+        _ => Err(ctx.mismatch("bstr")),
     }
 }
 
-fn validate_lt_uint(lt: i128, value: &Value) -> ValidateResult {
+fn validate_lt_uint(lt: i128, value: &Value, ctx: &Context) -> ValidateResult {
     match value {
         Value::Integer(x) => {
             // uint domain restriction
             if *x < 0 {
-                Err(mismatch("uint"))
+                Err(ctx.mismatch("uint"))
             } else if *x < lt {
                 Ok(())
             } else {
-                Err(mismatch("uint over .lt limit"))
+                Err(ctx.mismatch("uint over .lt limit"))
             }
         }
-        _ => Err(mismatch("uint")),
+        _ => Err(ctx.mismatch("uint")),
     }
 }
 
-fn validate_lt_nint(lt: i128, value: &Value) -> ValidateResult {
+fn validate_lt_nint(lt: i128, value: &Value, ctx: &Context) -> ValidateResult {
     match value {
         Value::Integer(x) => {
             // nint domain restriction: must be negative
             if *x >= 0 {
-                Err(mismatch("nint"))
+                Err(ctx.mismatch("nint"))
             } else if *x < lt {
                 Ok(())
             } else {
-                Err(mismatch("nint over .lt limit"))
+                Err(ctx.mismatch("nint over .lt limit"))
             }
         }
-        _ => Err(mismatch("nint")),
+        _ => Err(ctx.mismatch("nint")),
     }
 }
 
-fn validate_lt_int(lt: i128, value: &Value) -> ValidateResult {
+fn validate_lt_int(lt: i128, value: &Value, ctx: &Context) -> ValidateResult {
     match value {
         Value::Integer(x) => {
             if *x < lt {
                 Ok(())
             } else {
-                Err(mismatch("int over .lt limit"))
+                Err(ctx.mismatch("int over .lt limit"))
             }
         }
-        _ => Err(mismatch("int")),
+        _ => Err(ctx.mismatch("int")),
     }
 }
 
-fn validate_le_uint(lt: i128, value: &Value) -> ValidateResult {
+fn validate_le_uint(lt: i128, value: &Value, ctx: &Context) -> ValidateResult {
     match value {
         Value::Integer(x) => {
             // uint domain restriction
             if *x < 0 {
-                Err(mismatch("uint"))
+                Err(ctx.mismatch("uint"))
             } else if *x <= lt {
                 Ok(())
             } else {
-                Err(mismatch("uint over .le limit"))
+                Err(ctx.mismatch("uint over .le limit"))
             }
         }
-        _ => Err(mismatch("uint")),
+        _ => Err(ctx.mismatch("uint")),
     }
 }
 
-fn validate_le_nint(lt: i128, value: &Value) -> ValidateResult {
+fn validate_le_nint(lt: i128, value: &Value, ctx: &Context) -> ValidateResult {
     match value {
         Value::Integer(x) => {
             // nint domain restriction: must be negative
             if *x >= 0 {
-                Err(mismatch("nint"))
+                Err(ctx.mismatch("nint"))
             } else if *x <= lt {
                 Ok(())
             } else {
-                Err(mismatch("nint over .lt limit"))
+                Err(ctx.mismatch("nint over .lt limit"))
             }
         }
-        _ => Err(mismatch("nint")),
+        _ => Err(ctx.mismatch("nint")),
     }
 }
 
-fn validate_le_int(lt: i128, value: &Value) -> ValidateResult {
+fn validate_le_int(lt: i128, value: &Value, ctx: &Context) -> ValidateResult {
     match value {
         Value::Integer(x) => {
             if *x <= lt {
                 Ok(())
             } else {
-                Err(mismatch("int over .le limit"))
+                Err(ctx.mismatch("int over .le limit"))
             }
         }
-        _ => Err(mismatch("int")),
+        _ => Err(ctx.mismatch("int")),
     }
 }
 
-fn validate_gt_uint(lt: i128, value: &Value) -> ValidateResult {
+fn validate_gt_uint(lt: i128, value: &Value, ctx: &Context) -> ValidateResult {
     match value {
         Value::Integer(x) => {
             // uint domain restriction
             if *x < 0 {
-                Err(mismatch("uint"))
+                Err(ctx.mismatch("uint"))
             } else if *x > lt {
                 Ok(())
             } else {
-                Err(mismatch("uint under .gt limit"))
+                Err(ctx.mismatch("uint under .gt limit"))
             }
         }
-        _ => Err(mismatch("uint")),
+        _ => Err(ctx.mismatch("uint")),
     }
 }
 
-fn validate_gt_nint(lt: i128, value: &Value) -> ValidateResult {
+fn validate_gt_nint(lt: i128, value: &Value, ctx: &Context) -> ValidateResult {
     match value {
         Value::Integer(x) => {
             // nint domain restriction: must be negative
             if *x >= 0 {
-                Err(mismatch("nint"))
+                Err(ctx.mismatch("nint"))
             } else if *x > lt {
                 Ok(())
             } else {
-                Err(mismatch("nint over .gt limit"))
+                Err(ctx.mismatch("nint over .gt limit"))
             }
         }
-        _ => Err(mismatch("nint")),
+        _ => Err(ctx.mismatch("nint")),
     }
 }
 
-fn validate_gt_int(lt: i128, value: &Value) -> ValidateResult {
+fn validate_gt_int(lt: i128, value: &Value, ctx: &Context) -> ValidateResult {
     match value {
         Value::Integer(x) => {
             if *x > lt {
                 Ok(())
             } else {
-                Err(mismatch("int over .ge limit"))
+                Err(ctx.mismatch("int over .ge limit"))
             }
         }
-        _ => Err(mismatch("int")),
+        _ => Err(ctx.mismatch("int")),
     }
 }
 
-fn validate_ge_uint(lt: i128, value: &Value) -> ValidateResult {
+fn validate_ge_uint(lt: i128, value: &Value, ctx: &Context) -> ValidateResult {
     match value {
         Value::Integer(x) => {
             // uint domain restriction
             if *x < 0 {
-                Err(mismatch("uint"))
+                Err(ctx.mismatch("uint"))
             } else if *x >= lt {
                 Ok(())
             } else {
-                Err(mismatch("uint under .ge limit"))
+                Err(ctx.mismatch("uint under .ge limit"))
             }
         }
-        _ => Err(mismatch("uint")),
+        _ => Err(ctx.mismatch("uint")),
     }
 }
 
-fn validate_ge_nint(lt: i128, value: &Value) -> ValidateResult {
+fn validate_ge_nint(lt: i128, value: &Value, ctx: &Context) -> ValidateResult {
     match value {
         Value::Integer(x) => {
             // nint domain restriction: must be negative
             if *x >= 0 {
-                Err(mismatch("nint"))
+                Err(ctx.mismatch("nint"))
             } else if *x >= lt {
                 Ok(())
             } else {
-                Err(mismatch("nint over .ge limit"))
+                Err(ctx.mismatch("nint over .ge limit"))
             }
         }
-        _ => Err(mismatch("nint")),
+        _ => Err(ctx.mismatch("nint")),
     }
 }
 
-fn validate_ge_int(lt: i128, value: &Value) -> ValidateResult {
+fn validate_ge_int(lt: i128, value: &Value, ctx: &Context) -> ValidateResult {
     match value {
         Value::Integer(x) => {
             if *x >= lt {
                 Ok(())
             } else {
-                Err(mismatch("int over .ge limit"))
+                Err(ctx.mismatch("int over .ge limit"))
             }
         }
-        _ => Err(mismatch("int")),
+        _ => Err(ctx.mismatch("int")),
     }
 }
 
@@ -1617,7 +1732,7 @@ fn validate_choiceify_members(choices: &[Node], value: &Value, ctx: &Context) ->
         }
     }
     let expected = format!("choiceified group of {}", choices.len());
-    Err(mismatch(expected))
+    Err(ctx.mismatch(expected))
 }
 
 /// Validate a "choice-ified group" (the CDDL "&" operator)

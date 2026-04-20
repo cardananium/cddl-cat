@@ -379,7 +379,7 @@ fn validate_json_map_cut() {
             tstr => tstr,
         }"#;
     let err = validate_json_str("thing", cddl, json_str).unwrap_err();
-    assert_eq!(err.to_string(), "Mismatch(expected int)");
+    assert_eq!(err.to_string(), "Mismatch(expected int at $.foo)");
 
     // Only "=>" can ever be non-cut.  Members using ":" always get
     // cut semantics.
@@ -432,7 +432,7 @@ fn validate_json_map_cut() {
     let json_str = r#"{ "aaa": 17, "zzz": "baz" }"#;
     let cddl = r#"thing = {* tstr ^ => int }"#;
     let err = validate_json_str("thing", cddl, json_str).unwrap_err();
-    assert_eq!(err.to_string(), "Mismatch(expected int)");
+    assert_eq!(err.to_string(), "Mismatch(expected int at $.zzz)");
 }
 
 #[derive(Debug, Serialize)]
